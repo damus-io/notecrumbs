@@ -867,6 +867,197 @@ a:hover {
   font-size: 0.8rem;
 }
 
+/* x.com-style split homepage */
+.damus-home-body {
+  margin: 0;
+  min-height: 100vh;
+}
+
+.damus-home {
+  min-height: 100vh;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  align-items: stretch;
+}
+
+.damus-home-brand {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 48px;
+  position: relative;
+  overflow: hidden;
+}
+
+.damus-home-brand::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(circle at 50% 45%, rgba(248, 79, 255, 0.35) 0%, rgba(189, 102, 255, 0.12) 40%, transparent 70%);
+  pointer-events: none;
+}
+
+.damus-home-logo {
+  width: clamp(140px, 26vw, 320px);
+  height: auto;
+  border-radius: 28%;
+  box-shadow: 0 40px 120px rgba(189, 102, 255, 0.4);
+  position: relative;
+  z-index: 1;
+}
+
+.damus-home-panel {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 1.25rem;
+  padding: clamp(2rem, 6vw, 5rem);
+  max-width: 640px;
+}
+
+.damus-home-headline {
+  font-size: clamp(3rem, 8vw, 5rem);
+  font-weight: 800;
+  line-height: 1.02;
+  letter-spacing: -0.04em;
+  color: #ffffff;
+}
+
+.damus-home-subhead {
+  font-size: clamp(1.6rem, 4vw, 2.4rem);
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  color: #ffffff;
+  margin-bottom: 0.5rem;
+}
+
+.damus-home-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 0.85rem;
+  max-width: 340px;
+}
+
+.damus-home-btn {
+  border-radius: 999px;
+  padding: 0.85rem 1.5rem;
+  font-weight: 700;
+  font-size: 1.02rem;
+  text-align: center;
+  border: 1px solid var(--damus-card-border);
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.04);
+  transition: background 160ms ease, transform 160ms ease, box-shadow 160ms ease;
+}
+
+.damus-home-btn:hover {
+  background: rgba(255, 255, 255, 0.1);
+  text-decoration: none;
+  transform: translateY(-1px);
+}
+
+.damus-home-btn-primary {
+  background: linear-gradient(135deg, var(--damus-accent), var(--damus-accent-strong));
+  color: #090118;
+  border-color: transparent;
+  box-shadow: 0 14px 38px rgba(189, 102, 255, 0.4);
+}
+
+.damus-home-btn-primary:hover {
+  background: linear-gradient(135deg, var(--damus-accent), var(--damus-accent-strong));
+  color: #090118;
+  box-shadow: 0 20px 50px rgba(189, 102, 255, 0.5);
+}
+
+.damus-home-divider {
+  display: flex;
+  align-items: center;
+  gap: 0.85rem;
+  max-width: 340px;
+  margin: 0.25rem 0;
+  color: var(--damus-muted);
+  font-size: 0.85rem;
+}
+
+.damus-home-divider::before,
+.damus-home-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--damus-card-border);
+}
+
+.damus-home-hint {
+  color: var(--damus-muted);
+  font-size: 0.95rem;
+  margin: 0;
+}
+
+.damus-home-examples {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+.damus-home-examples li {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.damus-home-examples code {
+  font-size: 0.9rem;
+  color: var(--damus-accent);
+  word-break: break-all;
+}
+
+.damus-home-examples span {
+  font-size: 0.8rem;
+  color: var(--damus-muted);
+}
+
+.damus-home-foot {
+  margin: 0.5rem 0 0;
+  font-size: 0.85rem;
+  color: var(--damus-muted);
+}
+
+.damus-home-foot a {
+  color: inherit;
+  font-weight: 600;
+}
+
+.damus-home-foot a:hover {
+  color: #ffffff;
+}
+
+@media (max-width: 860px) {
+  .damus-home {
+    grid-template-columns: 1fr;
+  }
+
+  .damus-home-brand {
+    padding: 56px 24px 8px;
+  }
+
+  .damus-home-logo {
+    width: clamp(96px, 30vw, 160px);
+  }
+
+  .damus-home-panel {
+    padding: 1.5rem 1.75rem 3rem;
+    max-width: none;
+  }
+
+  .damus-home-actions,
+  .damus-home-divider {
+    max-width: none;
+  }
+}
+
 .damus-reply-content {
   font-size: 0.9rem;
   color: var(--damus-muted);

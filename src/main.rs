@@ -473,7 +473,7 @@ async fn serve(
                 .body(Full::new(Bytes::from_static(DAMUS_LOGO_ICON)))?);
         }
         "/" => {
-            return html::serve_homepage(r);
+            return html::serve_home_feed(app, r);
         }
         "/robots.txt" => {
             let body = sitemap::generate_robots_txt();

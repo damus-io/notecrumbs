@@ -1,7 +1,9 @@
 use crate::Error;
 use crate::{
     abbrev::{abbrev_str, abbreviate},
-    render::{NoteAndProfileRenderData, ProfileRenderData, PROFILE_FEED_RECENT_LIMIT},
+    render::{
+        NoteAndProfileRenderData, ProfileRenderData, HOME_FEED_LIMIT, PROFILE_FEED_RECENT_LIMIT,
+    },
     Notecrumbs,
 };
 use ammonia::Builder as HtmlSanitizer;
@@ -64,6 +66,11 @@ const ICON_KEY_CIRCLE: &str = r#"<svg viewBox="0 0 18 18" fill="none" xmlns="htt
 const ICON_CONTACT_CIRCLE: &str = r#"<svg viewBox="0 0 18 18" fill="none" xmlns="http://www.w3.org/2000/svg"><path fill-rule="evenodd" clip-rule="evenodd" d="M9 18C13.9706 18 18 13.9706 18 9C18 4.02944 13.9706 0 9 0C4.02944 0 0 4.02944 0 9C0 13.9706 4.02944 18 9 18ZM11.6667 6.66667C11.6667 8.13943 10.4728 9.33333 9.00004 9.33333C7.52728 9.33333 6.33337 8.13943 6.33337 6.66667C6.33337 5.19391 7.52728 4 9.00004 4C10.4728 4 11.6667 5.19391 11.6667 6.66667ZM13.6667 12.3333C13.6667 13.2538 11.5774 14 9.00004 14C6.42271 14 4.33337 13.2538 4.33337 12.3333C4.33337 11.4129 6.42271 10.6667 9.00004 10.6667C11.5774 10.6667 13.6667 11.4129 13.6667 12.3333Z" fill="currentColor"/></svg>"#;
 const ICON_LINK_CIRCLE: &str = r#"<svg viewBox="0 0 18 18" fill="none" xmlns="http://www.w3.org/2000/svg"><path fill-rule="evenodd" clip-rule="evenodd" d="M9 18C13.9706 18 18 13.9706 18 9C18 4.02944 13.9706 0 9 0C4.02944 0 0 4.02944 0 9C0 13.9706 4.02944 18 9 18ZM10.5074 5.12274C10.7369 4.89317 11.1091 4.89317 11.3387 5.12274L12.8772 6.6612C13.1067 6.89077 13.1067 7.26298 12.8772 7.49256L10.9541 9.41563C10.7588 9.6109 10.7588 9.92748 10.9541 10.1227C11.1494 10.318 11.4659 10.318 11.6612 10.1227L13.5843 8.19966C14.2044 7.57957 14.2044 6.57419 13.5843 5.95409L12.0458 4.41563C11.4257 3.79554 10.4203 3.79554 9.80025 4.41563L7.87718 6.33871C7.68191 6.53397 7.68191 6.85055 7.87718 7.04582C8.07244 7.24108 8.38902 7.24108 8.58428 7.04582L10.5074 5.12274ZM11.0843 7.62274C11.2795 7.42748 11.2795 7.1109 11.0843 6.91563C10.889 6.72037 10.5724 6.72037 10.3772 6.91563L7.10794 10.1849C6.91268 10.3801 6.91268 10.6967 7.10794 10.892C7.30321 11.0872 7.61979 11.0872 7.81505 10.892L11.0843 7.62274ZM7.04582 8.5843C7.24108 8.38904 7.24108 8.07246 7.04582 7.8772C6.85055 7.68194 6.53397 7.68194 6.33871 7.8772L4.41563 9.80027C3.79554 10.4204 3.79554 11.4257 4.41563 12.0458L5.9541 13.5843C6.57419 14.2044 7.57957 14.2044 8.19966 13.5843L10.1227 11.6612C10.318 11.466 10.318 11.1494 10.1227 10.9541C9.92748 10.7589 9.6109 10.7589 9.41563 10.9541L7.49256 12.8772C7.26299 13.1068 6.89077 13.1068 6.6612 12.8772L5.12274 11.3387C4.89317 11.1092 4.89317 10.737 5.12274 10.5074L7.04582 8.5843Z" fill="currentColor"/></svg>"#;
 const ICON_BITCOIN: &str = r#"<svg viewBox="0 0 18 18" fill="none" xmlns="http://www.w3.org/2000/svg"><path d="M8.28295 7.96658L8.23361 7.95179L8.76146 5.8347C8.81784 5.84928 8.88987 5.86543 8.97324 5.88412C9.67913 6.04237 11.1984 6.38297 10.9233 7.49805C10.6279 8.67114 8.87435 8.14427 8.28295 7.96658Z" fill="currentColor"/><path d="M7.3698 11.4046L7.4555 11.43C8.18407 11.6467 10.2516 12.2615 10.532 11.0972C10.8209 9.97593 8.96224 9.53925 8.13013 9.34375C8.0389 9.32232 7.96002 9.30378 7.89765 9.28756L7.3698 11.4046Z" fill="currentColor"/><path fill-rule="evenodd" clip-rule="evenodd" d="M9 18C13.9706 18 18 13.9706 18 9C18 4.02944 13.9706 0 9 0C4.02944 0 0 4.02944 0 9C0 13.9706 4.02944 18 9 18ZM12.8732 7.61593C13.0794 6.31428 12.1803 5.63589 10.9322 5.17799L11.3709 3.40745L10.3814 3.16221L9.95392 4.88751C9.88913 4.87105 9.82482 4.85441 9.76074 4.83784C9.56538 4.78731 9.3721 4.73731 9.17436 4.69431L9.6018 2.96901L8.58479 2.71696L8.15735 4.44226L6.13863 3.94193L5.847 5.12223C5.847 5.12223 6.59551 5.285 6.56824 5.30098C6.96889 5.40897 7.03686 5.69278 7.01489 5.90971L6.50629 7.91664L5.80746 10.7404C5.75255 10.8744 5.61847 11.0659 5.34426 10.9993C5.35573 11.012 4.61643 10.8087 4.61643 10.8087L4.12964 12.0541L6.08834 12.5875L5.65196 14.3489L6.63523 14.5926L7.07161 12.8312C7.22991 12.8767 7.38989 12.9139 7.54471 12.95C7.66051 12.9769 7.77355 13.0032 7.8807 13.0318L7.44432 14.7931L8.42939 15.0373L8.86577 13.2759C10.5611 13.5993 11.841 13.448 12.4129 11.7791C12.8726 10.4484 12.4427 9.68975 11.5496 9.18998C12.2207 9.02654 12.7174 8.56346 12.8732 7.61593Z" fill="currentColor"/></svg>"#;
+// Left-nav icons for the x.com-style app shell (24x24 stroke icons).
+const ICON_HOME: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M3 10.2 12 3l9 7.2V20a1 1 0 0 1-1 1h-5v-6h-6v6H4a1 1 0 0 1-1-1z"/></svg>"#;
+const ICON_EXPLORE: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20.5 20.5-3.6-3.6"/></svg>"#;
+const ICON_PLUS: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"><path d="M12 5v14M5 12h14"/></svg>"#;
+
 fn blocktype_name(blocktype: &BlockType) -> &'static str {
     match blocktype {
         BlockType::MentionBech32 => "mention",
@@ -2066,10 +2073,8 @@ pub fn serve_profile_html(
         )
     };
 
-    let profile = Profile::from_record(
-        PublicKey::from_slice(profile_note.pubkey()).unwrap(),
-        Some(profile_rec),
-    );
+    // Keep profile_rec alive for the borrowed profile_record fields above.
+    let _profile_rec = profile_rec;
     let mut recent_notes_html = String::new();
 
     let notes_filter = Filter::new()
@@ -2085,22 +2090,14 @@ pub fn serve_profile_html(
         Ok(mut note_results) => {
             if note_results.is_empty() {
                 recent_notes_html.push_str(
-                    r#"<section class="damus-section"><h2 class="damus-section-title">Recent Notes</h2><div class="damus-card"><p class="damus-supporting muted">No recent notes yet.</p></div></section>"#,
+                    r#"<section class="damus-feed"><div class="damus-feed-empty">No recent notes yet.</div></section>"#,
                 );
             } else {
                 note_results.sort_by_key(|result| result.note.created_at());
                 note_results.reverse();
-                recent_notes_html
-                    .push_str(r#"<section class="damus-section"><h2 class="damus-section-title">Recent Notes</h2>"#);
+                recent_notes_html.push_str(r#"<section class="damus-feed">"#);
                 for result in note_results.into_iter().take(PROFILE_FEED_RECENT_LIMIT) {
-                    let note_html = build_note_content_html(
-                        app,
-                        &result.note,
-                        &txn,
-                        &base_url,
-                        &profile,
-                        &crate::nip19::nip19_relays(nip),
-                    );
+                    let note_html = build_feed_item_html(app, &txn, &result.note, &base_url);
                     recent_notes_html.push_str(&note_html);
                 }
                 recent_notes_html.push_str("</section>");
@@ -2222,19 +2219,19 @@ pub fn serve_profile_html(
 
     let mut data = Vec::new();
     let scripts = format!("{LOCAL_TIME_SCRIPT}{DAMUS_PLATFORM_SCRIPT}");
+    let cta_url = format!("nostr:{bech32}");
+    let body = render_shell_body(&base_url, false, &cta_url, false, &main_content_html, &scripts);
 
     let page = format!(
         "<!DOCTYPE html>\n\
-<html lang=\"en\">\n  <head>\n    <meta charset=\"UTF-8\" />\n    <title>{page_title}</title>\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <meta name=\"description\" content=\"{og_description}\" />\n    <link rel=\"preload\" href=\"/fonts/PoetsenOne-Regular.ttf\" as=\"font\" type=\"font/ttf\" crossorigin />\n    <link rel=\"stylesheet\" href=\"/damus.css?v=8\" type=\"text/css\" />\n    <meta property=\"og:title\" content=\"{og_title}\" />\n    <meta property=\"og:description\" content=\"{og_description}\" />\n    <meta property=\"og:type\" content=\"profile\" />\n    <meta property=\"og:url\" content=\"{canonical_url}\" />\n    <meta property=\"og:image\" content=\"{og_image}\" />\n    <meta property=\"og:image:alt\" content=\"{og_image_alt}\" />\n    <meta property=\"og:image:height\" content=\"600\" />\n    <meta property=\"og:image:width\" content=\"1200\" />\n    <meta property=\"og:image:type\" content=\"image/png\" />\n    <meta property=\"og:site_name\" content=\"Damus\" />\n    <meta name=\"twitter:card\" content=\"summary_large_image\" />\n    <meta name=\"twitter:title\" content=\"{og_title}\" />\n    <meta name=\"twitter:description\" content=\"{og_description}\" />\n    <meta name=\"twitter:image\" content=\"{og_image}\" />\n    <meta name=\"theme-color\" content=\"#bd66ff\" />\n  </head>\n  <body>\n    <div class=\"damus-app\">\n      <header class=\"damus-header\">\n        <a class=\"damus-logo-link\" href=\"https://damus.io\" target=\"_blank\" rel=\"noopener noreferrer\"><img class=\"damus-logo-image\" src=\"/assets/logo_icon.png?v=2\" alt=\"Damus\" width=\"40\" height=\"40\" /></a>\n        <div class=\"damus-header-actions\">\n          <a class=\"damus-cta\" data-damus-cta data-default-url=\"nostr:{bech32}\" href=\"nostr:{bech32}\">Open in Damus</a>\n        </div>\n      </header>\n      <main class=\"damus-main\">\n{main_content}\n      </main>\n      <footer class=\"damus-footer\">\n        <a href=\"https://github.com/damus-io/notecrumbs\" target=\"_blank\" rel=\"noopener noreferrer\">Rendered by notecrumbs</a>\n      </footer>\n    </div>\n{scripts}\n  </body>\n</html>\n",
+<html lang=\"en\">\n  <head>\n    <meta charset=\"UTF-8\" />\n    <title>{page_title}</title>\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <meta name=\"description\" content=\"{og_description}\" />\n    <link rel=\"preload\" href=\"/fonts/PoetsenOne-Regular.ttf\" as=\"font\" type=\"font/ttf\" crossorigin />\n    <link rel=\"stylesheet\" href=\"/damus.css?v=9\" type=\"text/css\" />\n    <meta property=\"og:title\" content=\"{og_title}\" />\n    <meta property=\"og:description\" content=\"{og_description}\" />\n    <meta property=\"og:type\" content=\"profile\" />\n    <meta property=\"og:url\" content=\"{canonical_url}\" />\n    <meta property=\"og:image\" content=\"{og_image}\" />\n    <meta property=\"og:image:alt\" content=\"{og_image_alt}\" />\n    <meta property=\"og:image:height\" content=\"600\" />\n    <meta property=\"og:image:width\" content=\"1200\" />\n    <meta property=\"og:image:type\" content=\"image/png\" />\n    <meta property=\"og:site_name\" content=\"Damus\" />\n    <meta name=\"twitter:card\" content=\"summary_large_image\" />\n    <meta name=\"twitter:title\" content=\"{og_title}\" />\n    <meta name=\"twitter:description\" content=\"{og_description}\" />\n    <meta name=\"twitter:image\" content=\"{og_image}\" />\n    <meta name=\"theme-color\" content=\"#bd66ff\" />\n  </head>\n  {body}\n</html>\n",
         page_title = page_title_html,
         og_description = og_description_attr,
         og_image = og_image_attr,
         og_image_alt = og_image_alt_attr,
         og_title = og_title_attr,
         canonical_url = canonical_url_attr,
-        main_content = main_content_html,
-        bech32 = bech32,
-        scripts = scripts,
+        body = body,
     );
 
     let _ = data.write(page.as_bytes());
@@ -2245,12 +2242,186 @@ pub fn serve_profile_html(
         .body(Full::new(Bytes::from(data)))?)
 }
 
-pub fn serve_homepage(_r: Request<hyper::body::Incoming>) -> Result<Response<Full<Bytes>>, Error> {
+/// Renders the x.com-style left navigation rail shared by the home feed and
+/// profile pages. `active_home` highlights the Home entry. `cta_url` is the
+/// "Open in Damus" fallback target (a `nostr:` deep link on profiles, else a
+/// web URL); `cta_external` opens it in a new tab.
+fn render_left_nav(base_url: &str, active_home: bool, cta_url: &str, cta_external: bool) -> String {
+    let home_active = if active_home {
+        " damus-nav-link-active"
+    } else {
+        ""
+    };
+    let cta_url_attr = html_escape::encode_double_quoted_attribute(cta_url);
+    let (cta_target, cta_data_target, cta_rel) = if cta_external {
+        (
+            r#" target="_blank""#,
+            r#" data-default-target="_blank""#,
+            r#" rel="noopener noreferrer""#,
+        )
+    } else {
+        ("", "", "")
+    };
+    format!(
+        r#"<nav class="damus-nav" aria-label="Primary">
+          <div class="damus-nav-inner">
+            <a class="damus-nav-logo" href="{base}/" aria-label="Home">
+              <img src="/assets/logo_icon.png?v=2" alt="Damus" width="38" height="38" />
+            </a>
+            <a class="damus-nav-link{home_active}" href="{base}/">
+              <span class="damus-nav-icon">{home_icon}</span>
+              <span class="damus-nav-label">Home</span>
+            </a>
+            <a class="damus-nav-link" href="https://damus.io" target="_blank" rel="noopener noreferrer">
+              <span class="damus-nav-icon">{explore_icon}</span>
+              <span class="damus-nav-label">Explore</span>
+            </a>
+            <a class="damus-nav-cta" data-damus-cta data-default-url="{cta_url}"{cta_data_target} href="{cta_url}"{cta_target}{cta_rel}>
+              <span class="damus-nav-cta-label">Open in Damus</span>
+              <span class="damus-nav-cta-icon" aria-hidden="true">{plus_icon}</span>
+            </a>
+            <a class="damus-nav-account" href="https://damus.io" target="_blank" rel="noopener noreferrer">
+              <img src="/assets/logo_icon.png?v=2" alt="" width="40" height="40" />
+              <span class="damus-nav-account-names">
+                <span class="damus-nav-account-name">Damus</span>
+                <span class="damus-nav-account-handle">@damus</span>
+              </span>
+            </a>
+          </div>
+        </nav>"#,
+        base = base_url,
+        home_active = home_active,
+        home_icon = ICON_HOME,
+        explore_icon = ICON_EXPLORE,
+        plus_icon = ICON_PLUS,
+        cta_url = cta_url_attr,
+        cta_data_target = cta_data_target,
+        cta_target = cta_target,
+        cta_rel = cta_rel,
+    )
+}
+
+/// Wraps center-column content in the shared app shell (`<body>` with the left
+/// nav rail + centered feed column), appending the given scripts.
+fn render_shell_body(
+    base_url: &str,
+    active_home: bool,
+    cta_url: &str,
+    cta_external: bool,
+    center: &str,
+    scripts: &str,
+) -> String {
+    format!(
+        r#"<body class="damus-shell-body">
+    <div class="damus-shell">
+      {nav}
+      <main class="damus-shell-center">
+{center}
+      </main>
+    </div>
+{scripts}
+  </body>"#,
+        nav = render_left_nav(base_url, active_home, cta_url, cta_external),
+        center = center,
+        scripts = scripts,
+    )
+}
+
+/// Renders a single kind:1 note as a compact x.com-style feed row: avatar on the
+/// left, then a meta line (name · handle · time), the note body, embedded
+/// quotes, and engagement stats.
+fn build_feed_item_html(
+    app: &Notecrumbs,
+    txn: &Transaction,
+    note: &Note,
+    base_url: &str,
+) -> String {
+    let profile_rec = app.ndb.get_profile_by_pubkey(txn, note.pubkey()).ok();
+    let display_name = get_profile_display_name(profile_rec.as_ref()).unwrap_or("nostrich");
+    let display_name_html = html_escape::encode_text(display_name).into_owned();
+
+    let handle_html = profile_rec
+        .as_ref()
+        .and_then(|p| p.record().profile())
+        .and_then(|p| p.name())
+        .filter(|n| !n.is_empty())
+        .map(|name| {
+            format!(
+                r#"<span class="damus-feed-handle">@{}</span>"#,
+                html_escape::encode_text(name)
+            )
+        })
+        .unwrap_or_default();
+
+    let pfp_attr = pfp_url_attr(
+        profile_rec.as_ref().and_then(|r| r.record().profile()),
+        base_url,
+    );
+
+    let time_str = format_relative_time(note.created_at());
+    let time_html = html_escape::encode_text(&time_str).into_owned();
+
+    let mut body_buf = Vec::new();
+    let blocks = note.key().and_then(|nk| app.ndb.get_blocks_by_key(txn, nk).ok());
+    if let Some(ref blocks) = blocks {
+        render_note_content(&mut body_buf, note, blocks, &app.ndb, txn);
+    } else {
+        let _ = write!(body_buf, "{}", html_escape::encode_text(note.content()));
+    }
+    let note_body = String::from_utf8(body_buf).unwrap_or_default();
+
+    let quote_refs = collect_all_quote_refs(&app.ndb, txn, note);
+    let quotes_html = build_embedded_quotes_html(&app.ndb, txn, &quote_refs);
+    let stats_html = build_note_stats_html(&app.ndb, txn, note, true);
+
+    let note_bech32 = Nip19Event::new(EventId::from_byte_array(note.id().to_owned()))
+        .to_bech32()
+        .unwrap_or_default();
+    let author_npub = PublicKey::from_slice(note.pubkey())
+        .ok()
+        .and_then(|pk| pk.to_bech32().ok())
+        .unwrap_or_default();
+
+    format!(
+        r#"<article class="damus-feed-item">
+          <a href="{base}/{npub}" class="damus-feed-avatar-link">
+            <img src="{pfp}" class="damus-feed-avatar" alt="" />
+          </a>
+          <div class="damus-feed-main">
+            <div class="damus-feed-meta">
+              <a href="{base}/{npub}" class="damus-feed-author">{name}</a>
+              {handle}
+              <span class="damus-feed-dot">·</span>
+              <a href="{base}/{note_id}" class="damus-feed-time">{time}</a>
+            </div>
+            <div class="damus-feed-content damus-note-body">{body}</div>
+            {quotes}
+            {stats}
+          </div>
+        </article>"#,
+        base = base_url,
+        npub = author_npub,
+        pfp = pfp_attr,
+        name = display_name_html,
+        handle = handle_html,
+        note_id = note_bech32,
+        time = time_html,
+        body = note_body,
+        quotes = quotes_html,
+        stats = stats_html,
+    )
+}
+
+/// Serves the home feed at `/`: the latest kind:1 notes notecrumbs has fetched,
+/// rendered as an x.com-style timeline inside the app shell.
+pub fn serve_home_feed(
+    app: &Notecrumbs,
+    _r: Request<hyper::body::Incoming>,
+) -> Result<Response<Full<Bytes>>, Error> {
     let base_url = get_base_url();
 
-    let page_title = "Damus — notecrumbs frontend";
-    let description =
-        "Explore Nostr profiles and notes with the Damus-inspired notecrumbs frontend.";
+    let page_title = "Damus — Nostr home feed";
+    let description = "The latest notes flowing through Nostr, rendered by notecrumbs.";
     let og_image_url = format!("{}/assets/default_pfp.jpg", base_url);
 
     let canonical_url_attr = html_escape::encode_double_quoted_attribute(&base_url).into_owned();
@@ -2259,17 +2430,46 @@ pub fn serve_homepage(_r: Request<hyper::body::Incoming>) -> Result<Response<Ful
     let og_title_attr = html_escape::encode_double_quoted_attribute(page_title).into_owned();
     let page_title_html = html_escape::encode_text(page_title).into_owned();
 
-    let profile_example = format!("{}/npub1example", base_url);
-    let note_example = format!("{}/note1example", base_url);
-    let profile_example_html = html_escape::encode_text(&profile_example).into_owned();
-    let note_example_html = html_escape::encode_text(&note_example).into_owned();
-    let png_example_html = html_escape::encode_text(&format!("{}.png", note_example)).into_owned();
-    let json_example_html =
-        html_escape::encode_text(&format!("{}.json", profile_example)).into_owned();
+    // Build the feed from the latest kind:1 notes nostrdb has fetched.
+    let mut feed_html = String::new();
+    {
+        let txn = Transaction::new(&app.ndb)?;
+        let filter = Filter::new()
+            .kinds([1])
+            .limit(HOME_FEED_LIMIT as u64)
+            .build();
+        match app.ndb.query(&txn, &[filter], HOME_FEED_LIMIT as i32) {
+            Ok(mut results) => {
+                results.sort_by_key(|r| r.note.created_at());
+                results.reverse();
+                for result in results.into_iter().take(HOME_FEED_LIMIT) {
+                    feed_html.push_str(&build_feed_item_html(app, &txn, &result.note, &base_url));
+                }
+            }
+            Err(err) => warn!("home feed query failed: {err}"),
+        };
+    }
 
-    let mut data = Vec::new();
-    let _ = write!(
-        data,
+    if feed_html.is_empty() {
+        feed_html.push_str(
+            r#"<div class="damus-feed-empty">No notes yet. As people browse profiles and notes, the latest ones show up here.</div>"#,
+        );
+    }
+
+    let center = format!(
+        r#"<div class="damus-feed-head">
+          <div class="damus-feed-tabs">
+            <span class="damus-feed-tab damus-feed-tab-active">For you</span>
+          </div>
+        </div>
+        <div class="damus-feed">{feed}</div>"#,
+        feed = feed_html,
+    );
+
+    let scripts = format!("{LOCAL_TIME_SCRIPT}{DAMUS_PLATFORM_SCRIPT}");
+    let body = render_shell_body(&base_url, true, "https://damus.io", true, &center, &scripts);
+
+    let page = format!(
         r##"<!DOCTYPE html>
 <html lang="en">
   <head>
@@ -2278,7 +2478,7 @@ pub fn serve_homepage(_r: Request<hyper::body::Incoming>) -> Result<Response<Ful
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="description" content="{description}" />
     <link rel="preload" href="/fonts/PoetsenOne-Regular.ttf" as="font" type="font/ttf" crossorigin />
-    <link rel="stylesheet" href="/damus.css?v=8" type="text/css" />
+    <link rel="stylesheet" href="/damus.css?v=9" type="text/css" />
     <meta property="og:title" content="{og_title}" />
     <meta property="og:description" content="{description}" />
     <meta property="og:type" content="website" />
@@ -2291,36 +2491,7 @@ pub fn serve_homepage(_r: Request<hyper::body::Incoming>) -> Result<Response<Ful
     <meta name="twitter:image" content="{og_image}" />
     <meta name="theme-color" content="#bd66ff" />
   </head>
-  <body class="damus-home-body">
-    <main class="damus-home">
-      <div class="damus-home-brand">
-        <img class="damus-home-logo" src="/assets/logo_icon.png?v=2" alt="Damus" />
-      </div>
-      <div class="damus-home-panel">
-        <h1 class="damus-home-headline">Happening now</h1>
-        <h2 class="damus-home-subhead">Join Nostr today.</h2>
-        <div class="damus-home-actions">
-          <a class="damus-home-btn damus-home-btn-primary" data-damus-cta data-default-url="https://damus.io" data-default-target="_blank" rel="noopener noreferrer" href="https://damus.io">Open in Damus</a>
-          <a class="damus-home-btn" href="https://damus.io" target="_blank" rel="noopener noreferrer">Get Damus</a>
-        </div>
-        <p class="damus-home-divider"><span>or paste a link</span></p>
-        <p class="damus-home-hint">
-          Drop any Nostr identifier after the slash to render it instantly:
-        </p>
-        <ul class="damus-home-examples">
-          <li><code>{profile_example}</code><span>profile preview</span></li>
-          <li><code>{note_example}</code><span>note &amp; article preview</span></li>
-          <li><code>{png_example}</code><span>PNG share card</span></li>
-          <li><code>{json_example}</code><span>raw profile data</span></li>
-        </ul>
-        <p class="damus-home-foot">
-          Rendered by <a href="https://github.com/damus-io/notecrumbs" target="_blank" rel="noopener noreferrer">notecrumbs</a>
-          &middot; <a href="https://damus.io" target="_blank" rel="noopener noreferrer">damus.io</a>
-        </p>
-      </div>
-    </main>
-{platform_script}
-  </body>
+  {body}
 </html>
 "##,
         page_title = page_title_html,
@@ -2328,17 +2499,13 @@ pub fn serve_homepage(_r: Request<hyper::body::Incoming>) -> Result<Response<Ful
         og_title = og_title_attr,
         canonical_url = canonical_url_attr,
         og_image = og_image_attr,
-        profile_example = profile_example_html,
-        note_example = note_example_html,
-        png_example = png_example_html,
-        json_example = json_example_html,
-        platform_script = DAMUS_PLATFORM_SCRIPT,
+        body = body,
     );
 
     Ok(Response::builder()
         .header(header::CONTENT_TYPE, "text/html")
         .status(StatusCode::OK)
-        .body(Full::new(Bytes::from(data)))?)
+        .body(Full::new(Bytes::from(page)))?)
 }
 
 fn get_base_url() -> String {
@@ -2541,7 +2708,7 @@ pub fn serve_note_html(
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="description" content="{og_description}" />
     <link rel="preload" href="/fonts/PoetsenOne-Regular.ttf" as="font" type="font/ttf" crossorigin />
-    <link rel="stylesheet" href="/damus.css?v=8" type="text/css" />
+    <link rel="stylesheet" href="/damus.css?v=9" type="text/css" />
     <meta property="og:title" content="{og_title}" />
     <meta property="og:description" content="{og_description}" />
     <meta property="og:type" content="{og_type}" />

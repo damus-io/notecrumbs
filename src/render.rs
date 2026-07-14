@@ -31,6 +31,8 @@ use tracing::{debug, error, warn};
 const PURPLE: Color32 = Color32::from_rgb(0xcc, 0x43, 0xc5);
 pub const PROFILE_FEED_RECENT_LIMIT: usize = 12;
 pub const PROFILE_FEED_LOOKBACK_DAYS: u64 = 30;
+/// Number of recent notes shown on the home feed (`/`).
+pub const HOME_FEED_LIMIT: usize = 50;
 pub const DIRECT_REPLY_LIMIT: i32 = 50;
 
 #[derive(Clone)]

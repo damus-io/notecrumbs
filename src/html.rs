@@ -1,7 +1,7 @@
 use crate::Error;
 use crate::{
     abbrev::{abbrev_str, abbreviate},
-    config::IndexedUser,
+    config::{Config, IndexedUser},
     index_page, permalink,
     render::{
         NoteAndProfileRenderData, ProfileRenderData, HOME_FEED_LIMIT, PROFILE_FEED_RECENT_LIMIT,
@@ -2133,6 +2133,17 @@ struct ProfileHead<'a> {
     og_image_alt: &'a str,
     /// A ready-made `feed_link_tag`, or empty.
     feed_link: &'a str,
+    /// Ask search engines not to index the page (see `Config::noindex`).
+    noindex: bool,
+}
+
+/// The robots `<meta>` for a page that shouldn't be indexed, or empty.
+fn robots_meta(noindex: bool) -> &'static str {
+    if noindex {
+        r#"<meta name="robots" content="noindex" />"#
+    } else {
+        ""
+    }
 }
 
 /// A whole profile-style HTML page around `body`. Every field of `head` is
@@ -2146,9 +2157,10 @@ fn profile_style_page(head: &ProfileHead<'_>, body: &str) -> String {
     let og_image = html_escape::encode_double_quoted_attribute(head.og_image);
     let og_image_alt = html_escape::encode_double_quoted_attribute(head.og_image_alt);
     let feed_link = head.feed_link;
+    let robots = robots_meta(head.noindex);
     format!(
         "<!DOCTYPE html>\n\
-<html lang=\"en\">\n  <head>\n    <meta charset=\"UTF-8\" />\n    <title>{page_title}</title>\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <meta name=\"description\" content=\"{description}\" />\n    <link rel=\"canonical\" href=\"{canonical_url}\" />\n    {feed_link}\n    <link rel=\"preload\" href=\"/fonts/PoetsenOne-Regular.ttf\" as=\"font\" type=\"font/ttf\" crossorigin />\n    <link rel=\"stylesheet\" href=\"/damus.css?v=10\" type=\"text/css\" />\n    <meta property=\"og:title\" content=\"{title_attr}\" />\n    <meta property=\"og:description\" content=\"{description}\" />\n    <meta property=\"og:type\" content=\"{og_type}\" />\n    <meta property=\"og:url\" content=\"{canonical_url}\" />\n    <meta property=\"og:image\" content=\"{og_image}\" />\n    <meta property=\"og:image:alt\" content=\"{og_image_alt}\" />\n    <meta property=\"og:image:height\" content=\"600\" />\n    <meta property=\"og:image:width\" content=\"1200\" />\n    <meta property=\"og:image:type\" content=\"image/png\" />\n    <meta property=\"og:site_name\" content=\"Damus\" />\n    <meta name=\"twitter:card\" content=\"summary_large_image\" />\n    <meta name=\"twitter:title\" content=\"{title_attr}\" />\n    <meta name=\"twitter:description\" content=\"{description}\" />\n    <meta name=\"twitter:image\" content=\"{og_image}\" />\n    <meta name=\"theme-color\" content=\"#bd66ff\" />\n  </head>\n  {body}\n</html>\n",
+<html lang=\"en\">\n  <head>\n    <meta charset=\"UTF-8\" />\n    <title>{page_title}</title>\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <meta name=\"description\" content=\"{description}\" />\n    {robots}\n    <link rel=\"canonical\" href=\"{canonical_url}\" />\n    {feed_link}\n    <link rel=\"preload\" href=\"/fonts/PoetsenOne-Regular.ttf\" as=\"font\" type=\"font/ttf\" crossorigin />\n    <link rel=\"stylesheet\" href=\"/damus.css?v=10\" type=\"text/css\" />\n    <meta property=\"og:title\" content=\"{title_attr}\" />\n    <meta property=\"og:description\" content=\"{description}\" />\n    <meta property=\"og:type\" content=\"{og_type}\" />\n    <meta property=\"og:url\" content=\"{canonical_url}\" />\n    <meta property=\"og:image\" content=\"{og_image}\" />\n    <meta property=\"og:image:alt\" content=\"{og_image_alt}\" />\n    <meta property=\"og:image:height\" content=\"600\" />\n    <meta property=\"og:image:width\" content=\"1200\" />\n    <meta property=\"og:image:type\" content=\"image/png\" />\n    <meta property=\"og:site_name\" content=\"Damus\" />\n    <meta name=\"twitter:card\" content=\"summary_large_image\" />\n    <meta name=\"twitter:title\" content=\"{title_attr}\" />\n    <meta name=\"twitter:description\" content=\"{description}\" />\n    <meta name=\"twitter:image\" content=\"{og_image}\" />\n    <meta name=\"theme-color\" content=\"#bd66ff\" />\n  </head>\n  {body}\n</html>\n",
     )
 }
 
@@ -2273,6 +2285,7 @@ pub fn serve_profile_html(
             og_image: &og_image,
             og_image_alt: &og_image_alt,
             feed_link: &feed_link,
+            noindex: app.config.noindex(pubkey),
         },
         &body,
     );
@@ -2287,7 +2300,8 @@ pub fn serve_profile_html(
 /// linking to its canonical URL.
 fn build_index_article_html(app: &Notecrumbs, note: &Note) -> String {
     let meta = extract_article_metadata(note);
-    let href = html_escape::encode_double_quoted_attribute(&canonical_url(app, note)).into_owned();
+    let href =
+        html_escape::encode_double_quoted_attribute(&canonical_url(&app.config, note)).into_owned();
     let title = meta.title.as_deref().unwrap_or("Untitled article");
     let title_html = html_escape::encode_text(title);
     let published = meta.published_at.unwrap_or_else(|| note.created_at());
@@ -2418,6 +2432,7 @@ pub fn serve_index_html(
             og_image: &og_image,
             og_image_alt: text.display_name,
             feed_link: &feed_link_tag(app, user, text.display_name),
+            noindex: false,
         },
         &body,
     );
@@ -2581,7 +2596,7 @@ fn build_feed_item_html(
     let stats_html = build_note_stats_html(&app.ndb, txn, note, true);
 
     let note_href =
-        html_escape::encode_double_quoted_attribute(&canonical_url(app, note)).into_owned();
+        html_escape::encode_double_quoted_attribute(&canonical_url(&app.config, note)).into_owned();
     let author_npub = PublicKey::from_slice(note.pubkey())
         .ok()
         .and_then(|pk| pk.to_bech32().ok())
@@ -2713,10 +2728,9 @@ pub fn serve_home_feed(app: &Notecrumbs) -> Result<Response<Full<Bytes>>, Error>
 /// The canonical URL of a stored note: its permalink when the author is an
 /// indexed user (and the kind has one), otherwise the relay-less
 /// `note1…`/`naddr1…`. Percent-encoded; still attribute-escape it for HTML.
-pub fn canonical_url(app: &Notecrumbs, note: &Note) -> String {
-    let base_url = &app.config.base_url;
-    let permalink = app
-        .config
+pub fn canonical_url(config: &Config, note: &Note) -> String {
+    let base_url = &config.base_url;
+    let permalink = config
         .user_by_pubkey(note.pubkey())
         .and_then(|user| permalink::permalink_path(note, user.name.as_deref()));
     match permalink {
@@ -2782,7 +2796,7 @@ pub fn serve_note_html(
         }
     };
     let base_url = app.config.base_url.clone();
-    let canonical_url = canonical_url(app, &note);
+    let canonical_url = canonical_url(&app.config, &note);
     let fallback_image_url = format!("{}/{}.png", base_url, note_bech32);
 
     let mut display_title_raw = profile_name_raw.to_string();
@@ -2932,6 +2946,7 @@ pub fn serve_note_html(
     <title>{page_title}</title>
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="description" content="{og_description}" />
+    {robots}
     <link rel="canonical" href="{canonical_url}" />
     {feed_link}
     <link rel="preload" href="/fonts/PoetsenOne-Regular.ttf" as="font" type="font/ttf" crossorigin />
@@ -2978,6 +2993,7 @@ pub fn serve_note_html(
         og_title = og_title_attr,
         canonical_url = canonical_url_attr,
         feed_link = feed_link,
+        robots = robots_meta(app.config.noindex(note.pubkey())),
         og_type = og_type,
         main_content = main_content_html,
         bech32 = note_bech32,

@@ -229,6 +229,14 @@ impl Config {
             Mode::Gateway => None,
         }
     }
+
+    /// Whether pages for `author`'s notes and profile ask search engines not
+    /// to index them: in personal mode everything but the owner's own
+    /// content (other people's notes are only here because they reply to
+    /// or mention the owner). Gateway mode indexes everything.
+    pub fn noindex(&self, author: &[u8; 32]) -> bool {
+        self.owner().is_some_and(|owner| &owner.pubkey != author)
+    }
 }
 
 /// Parse a pubkey given as an `npub1…` or 64-char hex string.
@@ -496,6 +504,26 @@ mod tests {
         let bad_name = format!(r#"{{"names": {{"npub1abc": "{JB55_HEX}"}}}}"#);
         let e = parse_users_json(&bad_name).unwrap_err().to_string();
         assert!(e.contains("npub1abc"), "error should name the entry: {e}");
+    }
+
+    #[test]
+    fn noindex_only_strangers_in_personal_mode() {
+        let owner = parse(&["nc", "--mode", "personal", "--npub", JB55_NPUB]).unwrap();
+        let jb55 = owner.users[0].pubkey;
+        let stranger = [7u8; 32];
+        assert!(!owner.noindex(&jb55));
+        assert!(owner.noindex(&stranger));
+
+        let gateway = Config {
+            mode: Mode::Gateway,
+            users: vec![IndexedUser {
+                name: Some("jb55".to_string()),
+                pubkey: jb55,
+            }],
+            ..owner
+        };
+        assert!(!gateway.noindex(&jb55));
+        assert!(!gateway.noindex(&stranger));
     }
 
     #[test]

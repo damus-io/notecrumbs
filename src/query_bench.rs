@@ -532,16 +532,26 @@ fn query_bench() {
         },
     );
 
-    // --- sitemap: kinds=[1] since 90d limit 10000, kinds=[30023] since 365d
-    //     limit 10000, kinds=[0] limit 10000 → kinds (kind index, bounded
-    //     by limit), one bech32 encode per row. Runs on every request.
+    // --- sitemap (gateway): one authors+kinds limit-1 query per indexed
+    //     user, then kinds=[1] since 90d limit 10000, kinds=[30023] since
+    //     365d limit 10000, kinds=[0] limit 10000 → kinds (kind index,
+    //     bounded by limit), one canonical URL per row. Runs on every
+    //     request.
+    let gateway = crate::config::Config {
+        mode: crate::config::Mode::Gateway,
+        base_url: "https://example.com".to_string(),
+        bind: "127.0.0.1:0".parse().unwrap(),
+        db_dir: ".".into(),
+        relays: vec![],
+        users: users.to_vec(),
+    };
     let runs: Vec<()> = vec![(); 10];
     time_each(
         "generate_sitemap (whole request)",
-        "kinds x3",
+        "users + kinds x3",
         &runs,
         |_| {
-            let xml = sitemap::generate_sitemap(ndb, "https://example.com").unwrap();
+            let xml = sitemap::generate_sitemap(ndb, &gateway).unwrap();
             xml.matches("<url>").count()
         },
     );

@@ -98,6 +98,28 @@ pub fn index_page<'a>(
     }
 }
 
+/// The newest `max` posts of `pubkey`'s index, newest first: the index's
+/// pages walked until `max` posts are in hand or nothing older is listed.
+pub fn newest_posts<'a>(
+    ndb: &Ndb,
+    txn: &'a Transaction,
+    pubkey: &[u8; 32],
+    max: usize,
+) -> Vec<Note<'a>> {
+    let mut posts = Vec::new();
+    let mut before = None;
+    loop {
+        let page = index_page(ndb, txn, pubkey, before);
+        posts.extend(page.posts);
+        match page.older {
+            Some(older) if posts.len() < max => before = Some(older),
+            _ => break,
+        }
+    }
+    posts.truncate(max);
+    posts
+}
+
 /// Whether a note of the index's kinds belongs on the index: a kind-1 that
 /// isn't a reply, or the newest version of an article with a `d` tag.
 fn is_listed(ndb: &Ndb, txn: &Transaction, note: &Note) -> bool {
@@ -138,58 +160,18 @@ fn has_newer_version(ndb: &Ndb, txn: &Transaction, note: &Note, d: &str) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostrdb::{Config as NdbConfig, NoteBuildOptions, NoteBuilder};
-    use std::time::Duration;
+    use crate::test_ndb::{self, build_note, temp_ndb};
 
     const SECKEY: [u8; 32] = [9u8; 32];
 
-    fn temp_ndb(name: &str) -> Ndb {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::path::PathBuf::from("target/test-dbs").join(format!("{name}-{nanos}"));
-        std::fs::create_dir_all(&dir).unwrap();
-        Ndb::new(&dir.to_string_lossy(), &NdbConfig::new()).unwrap()
-    }
-
     fn build(kind: u32, content: &str, created_at: u64, tags: &[&[&str]]) -> Note<'static> {
-        let mut builder = NoteBuilder::new()
-            .kind(kind)
-            .content(content)
-            .created_at(created_at)
-            .options(NoteBuildOptions::default().created_at(false).sign(&SECKEY));
-        for tag in tags {
-            builder = builder.start_tag();
-            for value in *tag {
-                builder = builder.tag_str(value);
-            }
-        }
-        builder.build().expect("build note")
+        build_note(&SECKEY, kind, content, created_at, tags)
     }
 
     /// Ingest `notes` and wait until ndb has stored them all; returns their
     /// author.
     async fn ingest(ndb: &Ndb, notes: &[Note<'static>]) -> [u8; 32] {
-        let ids: Vec<[u8; 32]> = notes.iter().map(|n| *n.id()).collect();
-        let sub = ndb
-            .subscribe(&[Filter::new().ids(ids.iter()).build()])
-            .unwrap();
-        for note in notes {
-            ndb.process_event(&note.json().expect("note json"))
-                .expect("ingest");
-        }
-        let mut seen = 0;
-        while seen < notes.len() {
-            let keys = tokio::time::timeout(
-                Duration::from_secs(5),
-                ndb.wait_for_notes(sub, notes.len() as u32),
-            )
-            .await
-            .expect("ingest timed out")
-            .expect("wait_for_notes");
-            seen += keys.len();
-        }
+        test_ndb::ingest(ndb, notes).await;
         *notes[0].pubkey()
     }
 

@@ -11,7 +11,7 @@ use crate::{
 };
 use http_body_util::Full;
 use hyper::{body::Bytes, header, Response, StatusCode};
-use nostrdb::{Ndb, Note, Transaction};
+use nostrdb::{Note, Transaction};
 use std::fmt::Write;
 
 /// Entries per feed.
@@ -46,22 +46,6 @@ struct Entry {
     content_html: String,
 }
 
-/// The newest [`FEED_SIZE`] posts of `pubkey`'s index, newest first.
-pub fn feed_posts<'a>(ndb: &Ndb, txn: &'a Transaction, pubkey: &[u8; 32]) -> Vec<Note<'a>> {
-    let mut posts = Vec::new();
-    let mut before = None;
-    loop {
-        let page = index_page::index_page(ndb, txn, pubkey, before);
-        posts.extend(page.posts);
-        match page.older {
-            Some(older) if posts.len() < FEED_SIZE => before = Some(older),
-            _ => break,
-        }
-    }
-    posts.truncate(FEED_SIZE);
-    posts
-}
-
 /// Serve `user`'s Atom feed.
 pub fn serve_feed(app: &Notecrumbs, user: &IndexedUser) -> Result<Response<Full<Bytes>>, Error> {
     let xml = atom_feed(app, user)?;
@@ -78,7 +62,7 @@ fn atom_feed(app: &Notecrumbs, user: &IndexedUser) -> Result<String, Error> {
     let profile_rec = app.ndb.get_profile_by_pubkey(&txn, &user.pubkey).ok();
     let text = html::ProfileText::new(profile_rec.as_ref().and_then(|r| r.record().profile()));
 
-    let entries: Vec<Entry> = feed_posts(&app.ndb, &txn, &user.pubkey)
+    let entries: Vec<Entry> = index_page::newest_posts(&app.ndb, &txn, &user.pubkey, FEED_SIZE)
         .iter()
         .map(|note| entry(app, &txn, note))
         .collect();
@@ -102,7 +86,7 @@ fn atom_feed(app: &Notecrumbs, user: &IndexedUser) -> Result<String, Error> {
 /// The entry for one listed post: an article's title, summary and rendered
 /// markdown, or a note's leading text and rendered body.
 fn entry(app: &Notecrumbs, txn: &Transaction, note: &Note) -> Entry {
-    let url = html::canonical_url(app, note);
+    let url = html::canonical_url(&app.config, note);
     if note.kind() == KIND_ARTICLE {
         let meta = html::extract_article_metadata(note);
         let published = meta.published_at.unwrap_or_else(|| note.created_at());

@@ -44,6 +44,8 @@ mod query_bench;
 mod relay_pool;
 mod render;
 mod sitemap;
+#[cfg(test)]
+mod test_ndb;
 mod unknowns;
 
 use config::Config;
@@ -584,7 +586,7 @@ async fn serve_path(app: &Notecrumbs, target: &str) -> Result<Response<Full<Byte
                 .header(header::CACHE_CONTROL, "public, max-age=86400")
                 .body(Full::new(Bytes::from(body)))?);
         }
-        "/sitemap.xml" => match sitemap::generate_sitemap(&app.ndb, &app.config.base_url) {
+        "/sitemap.xml" => match sitemap::generate_sitemap(&app.ndb, &app.config) {
             Ok(xml) => {
                 return Ok(Response::builder()
                     .status(StatusCode::OK)
@@ -1706,7 +1708,7 @@ mod tests {
         let note = app.ndb.get_note_by_id(&txn, event.id.as_bytes()).unwrap();
         let note1 = event.id.to_bech32().unwrap();
         assert_eq!(
-            html::canonical_url(&app, &note),
+            html::canonical_url(&app.config, &note),
             format!("https://example.com/{note1}")
         );
     }
@@ -1723,7 +1725,7 @@ mod tests {
         let txn = Transaction::new(&app.ndb).unwrap();
         let note = app.ndb.get_note_by_id(&txn, event.id.as_bytes()).unwrap();
 
-        let url = html::canonical_url(&app, &note);
+        let url = html::canonical_url(&app.config, &note);
         let bech32 = url.strip_prefix("https://example.com/").expect(&url);
         match Nip19::from_bech32(bech32).expect("valid bech32") {
             Nip19::Coordinate(c) => {
@@ -1879,6 +1881,73 @@ mod tests {
         assert!(other_body.contains(&format!(
             r#"<link rel="canonical" href="https://example.com/{other_npub}" />"#
         )));
+    }
+
+    const NOINDEX: &str = r#"<meta name="robots" content="noindex" />"#;
+
+    /// The HTML of a stored note, requested by nevent.
+    async fn note_page(app: &Notecrumbs, event: &Event) -> String {
+        let nevent = Nip19Event::new(event.id).to_bech32().unwrap();
+        let resp = serve_path(app, &format!("/{nevent}"))
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        body_string(resp).await
+    }
+
+    #[tokio::test]
+    async fn personal_noindexes_other_peoples_pages_only() {
+        let (app, owner) = personal_app_with_owner("noindex-personal").await;
+        let stranger = Keys::generate();
+        let mine = sign_note(&owner, "my own note", NOON_JAN_1_2024);
+        let theirs = sign_note(&stranger, "a reply to you", NOON_JAN_1_2024);
+        for event in [&mine, &theirs] {
+            ingest(&app, event).await;
+        }
+        for keys in [&owner, &stranger] {
+            let metadata = EventBuilder::metadata(&Metadata::new().name("someone"))
+                .sign_with_keys(keys)
+                .expect("sign metadata");
+            ingest(&app, &metadata).await;
+        }
+
+        // The owner's note over the bech32 route redirects to its
+        // permalink, so check the permalink page.
+        let resp = serve_path(&app, &stored_permalink(&app, &mine, None))
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(!body_string(resp).await.contains(NOINDEX));
+        assert!(note_page(&app, &theirs).await.contains(NOINDEX));
+
+        let profile_html = |keys: &Keys| {
+            let pk = keys.public_key();
+            let key = {
+                let txn = Transaction::new(&app.ndb).unwrap();
+                app.ndb
+                    .get_profilekey_by_pubkey(&txn, &pk.to_bytes())
+                    .unwrap()
+            };
+            html::serve_profile_html(
+                &app,
+                &Nip19::Pubkey(pk),
+                Some(&ProfileRenderData::Profile(key)),
+            )
+            .expect("profile html")
+        };
+        assert!(!body_string(profile_html(&owner)).await.contains(NOINDEX));
+        assert!(body_string(profile_html(&stranger)).await.contains(NOINDEX));
+
+        let resp = serve_path(&app, "/").await.expect("response");
+        assert!(!body_string(resp).await.contains(NOINDEX));
+    }
+
+    #[tokio::test]
+    async fn gateway_never_noindexes() {
+        let app = test_app(Mode::Gateway, "noindex-gateway").await;
+        let event = sign_note(&Keys::generate(), "anyone", NOON_JAN_1_2024);
+        ingest(&app, &event).await;
+        assert!(!note_page(&app, &event).await.contains(NOINDEX));
     }
 
     // ---- Atom feeds ----

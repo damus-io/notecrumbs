@@ -9,9 +9,27 @@
 //! the REQs whenever a relay reconnects. This module only decides what to
 //! subscribe to, and where.
 //!
-//! History is not requested here (that is the negentropy backfill), and
-//! neither are parents, quotes or the profiles of people who show up (the
-//! context backfill).
+//! **History.** Each subscription also carries *history* filters, which
+//! the Session backfills with NIP-77 negentropy against nostrdb: it diffs
+//! what the relay holds with what nostrdb already has and pulls only the
+//! missing ids, and re-runs the diff whenever the relay reconnects, so the
+//! gap a disconnect leaves is filled too. The window is
+//! [`history_filters`]: all of an indexed user's own authored events (no
+//! `since`), and the last [`INTERACTION_HISTORY_SECS`] of interactions.
+//! Serving never waits on it; one `info` line reports when a round settles.
+//!
+//! The Session has no fallback for a relay that doesn't speak NIP-77: it
+//! logs the NOTICE and skips the filter, or gives up after its retries if
+//! the relay never answers. relay.damus.io and nos.lol both reply
+//! "negentropy disabled". So each round also pulls the same history with
+//! one plain NIP-01 `REQ` per filter per relay, capped at
+//! [`REQ_FALLBACK_LIMIT`] (the newest events), straight into nostrdb. On a
+//! relay that does speak NIP-77 this re-sends at most that many events,
+//! which nostrdb dedups. It runs once per round, not on reconnect: there the
+//! live REQs, re-sent with `since = startup`, cover the gap.
+//!
+//! Parents, quotes and the profiles of people who show up are not requested
+//! here (that is the context backfill).
 //!
 //! **Relay routing.** Every filter is subscribed on the union of all relays
 //! (configured ∪ every user's NIP-65 read and write relays), rather than
@@ -23,8 +41,11 @@
 use crate::config::IndexedUser;
 use nostr::prelude::RelayUrl;
 use nostrdb::{Filter, Ndb, Note, Transaction};
-use nostrdb_net::relay::sync::Session;
+use nostrdb_net::relay::sync::{Relay as SyncRelay, Session};
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::sync::Arc;
+use std::time::Instant;
 use tokio::task::JoinHandle;
 use tracing::{error, info, warn};
 
@@ -44,6 +65,19 @@ const MAX_RELAYS_PER_USER: usize = 8;
 
 const RELAY_LIST_KIND: u16 = 10002;
 
+/// How far back interactions are backfilled: one year.
+///
+/// An indexed user's own events are backfilled in full, since they are
+/// the index and there are few of them. Mentions, replies, reactions and
+/// zaps from everyone else grow with popularity and get stale, so they stop
+/// at a year: enough that a recent note's page shows its replies and zap
+/// totals, without pulling a popular account's whole history of reactions.
+pub const INTERACTION_HISTORY_SECS: u64 = 365 * 24 * 60 * 60;
+
+/// `limit` on each history filter's NIP-01 `REQ` fallback: strfry's default
+/// maximum, so relays don't clamp it lower.
+pub const REQ_FALLBACK_LIMIT: u64 = 500;
+
 /// The live REQs for `users`, one per chunk of [`PUBKEYS_PER_FILTER`]
 /// pubkeys, each carrying an *authored* filter (`authors`) and an
 /// *interactions* filter (`#p`), both from `since`.
@@ -51,21 +85,63 @@ const RELAY_LIST_KIND: u16 = 10002;
 /// nostrdb filters are `!Send`, so callers build these where they use them
 /// rather than holding them across an `.await`.
 pub fn index_filters(users: &[IndexedUser], since: u64) -> Vec<Vec<Filter>> {
+    chunked_filters(users, Some(since), Some(since))
+}
+
+/// The history the Session backfills for `users`, chunked exactly like
+/// [`index_filters`] so chunk `i` of each goes in one subscription: every
+/// authored event (no `since`), and interactions from
+/// [`INTERACTION_HISTORY_SECS`] before `now`.
+pub fn history_filters(users: &[IndexedUser], now: u64) -> Vec<Vec<Filter>> {
+    chunked_filters(
+        users,
+        None,
+        Some(now.saturating_sub(INTERACTION_HISTORY_SECS)),
+    )
+}
+
+/// [`history_filters`] as wire JSON for the NIP-01 `REQ` fallback, each
+/// capped at [`REQ_FALLBACK_LIMIT`], flattened across chunks.
+pub fn history_req_filters(users: &[IndexedUser], now: u64) -> Vec<String> {
+    history_filters(users, now)
+        .iter()
+        .flatten()
+        .filter_map(|filter| {
+            let mut json: serde_json::Value = serde_json::from_str(&filter.json().ok()?).ok()?;
+            json["limit"] = REQ_FALLBACK_LIMIT.into();
+            Some(json.to_string())
+        })
+        .collect()
+}
+
+/// The authored + interactions filter pair per chunk of
+/// [`PUBKEYS_PER_FILTER`] pubkeys, each bounded below by its `since`.
+fn chunked_filters(
+    users: &[IndexedUser],
+    authored_since: Option<u64>,
+    interactions_since: Option<u64>,
+) -> Vec<Vec<Filter>> {
+    let with_since = |builder: nostrdb::FilterBuilder, since: Option<u64>| match since {
+        Some(since) => builder.since(since).build(),
+        None => builder.build(),
+    };
     let pubkeys: Vec<&[u8; 32]> = users.iter().map(|u| &u.pubkey).collect();
     pubkeys
         .chunks(PUBKEYS_PER_FILTER)
         .map(|chunk| {
             vec![
-                Filter::new()
-                    .authors(chunk.iter().copied())
-                    .kinds(AUTHORED_KINDS.map(u64::from))
-                    .since(since)
-                    .build(),
-                Filter::new()
-                    .pubkeys(chunk.iter().copied())
-                    .kinds(INTERACTION_KINDS.map(u64::from))
-                    .since(since)
-                    .build(),
+                with_since(
+                    Filter::new()
+                        .authors(chunk.iter().copied())
+                        .kinds(AUTHORED_KINDS.map(u64::from)),
+                    authored_since,
+                ),
+                with_since(
+                    Filter::new()
+                        .pubkeys(chunk.iter().copied())
+                        .kinds(INTERACTION_KINDS.map(u64::from)),
+                    interactions_since,
+                ),
             ]
         })
         .collect()
@@ -79,18 +155,70 @@ fn subscription_id(chunk: usize) -> String {
     format!("index-{chunk}")
 }
 
-/// Where index sync declares its live subscriptions: the [`Session`] in
+/// Where index sync declares its subscriptions: the [`Session`] in
 /// production, a recorder in tests.
-pub trait LiveSubs: Send + 'static {
-    /// Upsert live subscription `id` on `relay`.
-    fn set_live(&self, id: String, relay: &RelayUrl, filters: Vec<Filter>);
+pub trait IndexSubs: Send + Sync + 'static {
+    /// Upsert subscription `id` on `relay`: a live REQ of `live`, and a
+    /// negentropy backfill of `history`.
+    fn declare(&self, id: String, relay: &RelayUrl, live: Vec<Filter>, history: Vec<Filter>);
+
+    /// Resolve once every backfill declared so far has settled, whether it
+    /// synced or gave up.
+    fn settled(&self) -> impl Future<Output = ()> + Send;
+
+    /// Pull `filters` (wire JSON) from `relay` with one NIP-01 `REQ` each,
+    /// into `ndb`. Returns how many events arrived.
+    fn fetch(
+        &self,
+        ndb: Ndb,
+        relay: RelayUrl,
+        filters: Vec<String>,
+    ) -> impl Future<Output = usize> + Send + 'static;
 }
 
-impl LiveSubs for Session {
-    fn set_live(&self, id: String, relay: &RelayUrl, filters: Vec<Filter>) {
-        // No history filters: backfill is a separate pass.
-        self.set_subscription(id, relay.as_str(), filters, Vec::new());
+impl IndexSubs for Session {
+    fn declare(&self, id: String, relay: &RelayUrl, live: Vec<Filter>, history: Vec<Filter>) {
+        self.set_subscription(id, relay.as_str(), live, history);
     }
+
+    fn settled(&self) -> impl Future<Output = ()> + Send {
+        self.wait_for_sync()
+    }
+
+    fn fetch(
+        &self,
+        ndb: Ndb,
+        relay: RelayUrl,
+        filters: Vec<String>,
+    ) -> impl Future<Output = usize> + Send + 'static {
+        req_backfill(ndb, relay, filters)
+    }
+}
+
+/// One short-lived connection to `relay` that `REQ`s each filter and ingests
+/// what comes back into `ndb`, waiting until it is queryable. Errors are
+/// logged, not returned: this is best-effort history.
+async fn req_backfill(ndb: Ndb, relay: RelayUrl, filters: Vec<String>) -> usize {
+    // The `Box<dyn Error>`s here are `!Send`: turn each into a string inside
+    // its match arm, before the next `.await`.
+    let mut conn = match SyncRelay::connect(relay.as_str()).await {
+        Ok(conn) => conn,
+        Err(err) => {
+            warn!("index sync: REQ backfill: {relay}: {err}");
+            return 0;
+        }
+    };
+    let mut events = 0;
+    for filter in &filters {
+        match conn.sync_into(&ndb, filter).await {
+            Ok(ids) => events += ids.len(),
+            Err(err) => {
+                warn!("index sync: REQ backfill: {relay}: {err}");
+                break;
+            }
+        }
+    }
+    events
 }
 
 /// One NIP-65 `r` tag: `["r", url]` or `["r", url, marker]`.
@@ -212,7 +340,7 @@ fn stored_relay_lists(
 /// Start realtime sync for `users` on `subs` (normally a [`Session`] over
 /// the same `ndb`), which the task keeps alive. Returns `None` (and does
 /// nothing) when there are no indexed users.
-pub fn spawn<S: LiveSubs>(
+pub fn spawn<S: IndexSubs>(
     ndb: Ndb,
     subs: S,
     users: Vec<IndexedUser>,
@@ -225,7 +353,7 @@ pub fn spawn<S: LiveSubs>(
         .iter()
         .filter_map(|r| RelayUrl::parse(r).ok())
         .collect();
-    Some(tokio::spawn(run(ndb, subs, users, configured)))
+    Some(tokio::spawn(run(ndb, Arc::new(subs), users, configured)))
 }
 
 /// Relays from `candidates` not yet in `subscribed`, in order, deduped.
@@ -242,25 +370,69 @@ fn fresh_relays(
     fresh
 }
 
-/// Declare every chunk's live subscription on `relays` and record them as
-/// subscribed.
+/// Declare every chunk's subscription (live from `since`, plus its history)
+/// on `relays` and record them as subscribed.
 fn subscribe_on(
-    subs: &impl LiveSubs,
+    subs: &impl IndexSubs,
     users: &[IndexedUser],
     since: u64,
     relays: Vec<RelayUrl>,
     subscribed: &mut HashSet<RelayUrl>,
 ) {
     for relay in relays {
-        for (chunk, filters) in index_filters(users, since).into_iter().enumerate() {
-            subs.set_live(subscription_id(chunk), &relay, filters);
+        let live = index_filters(users, since);
+        let history = history_filters(users, since);
+        for (chunk, (live, history)) in live.into_iter().zip(history).enumerate() {
+            subs.declare(subscription_id(chunk), &relay, live, history);
         }
         subscribed.insert(relay);
     }
     metrics::gauge!("notecrumbs_index_relays", subscribed.len() as f64);
 }
 
-async fn run<S: LiveSubs>(ndb: Ndb, subs: S, users: Vec<IndexedUser>, configured: Vec<RelayUrl>) {
+/// Run a round's `REQ` fallback on `relays`, then wait for the Session's
+/// negentropy backfills declared so far, and log one `info` line. Runs on
+/// its own task: nothing waits for history.
+fn backfill_round<S: IndexSubs>(
+    subs: &Arc<S>,
+    ndb: &Ndb,
+    round: &'static str,
+    users: &[IndexedUser],
+    since: u64,
+    relays: Vec<RelayUrl>,
+) {
+    let filters = history_req_filters(users, since);
+    let (subs, ndb, users) = (subs.clone(), ndb.clone(), users.len());
+    let started = Instant::now();
+    tokio::spawn(async move {
+        let relay_count = relays.len();
+        let mut fetches = tokio::task::JoinSet::new();
+        for relay in relays {
+            fetches.spawn(subs.fetch(ndb.clone(), relay, filters.clone()));
+        }
+        // Poll the settle barrier right away, so it snapshots this round's
+        // backfills rather than whatever a later round declared meanwhile.
+        let (req_events, ()) = tokio::join!(
+            async { fetches.join_all().await.into_iter().sum::<usize>() },
+            subs.settled()
+        );
+        info!(
+            round,
+            users,
+            relays = relay_count,
+            req_events,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "index sync: history backfill settled"
+        );
+    });
+}
+
+async fn run<S: IndexSubs>(
+    ndb: Ndb,
+    subs: Arc<S>,
+    users: Vec<IndexedUser>,
+    configured: Vec<RelayUrl>,
+) {
     let since = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
@@ -289,7 +461,8 @@ async fn run<S: LiveSubs>(ndb: Ndb, subs: S, users: Vec<IndexedUser>, configured
                 .flat_map(|stored| stored.relays.iter().cloned()),
         ),
     );
-    subscribe_on(&subs, &users, since, initial, &mut subscribed);
+    subscribe_on(&*subs, &users, since, initial.clone(), &mut subscribed);
+    backfill_round(&subs, &ndb, "startup", &users, since, initial);
 
     metrics::gauge!("notecrumbs_index_users", users.len() as f64);
     info!(
@@ -342,7 +515,8 @@ async fn run<S: LiveSubs>(ndb: Ndb, subs: S, users: Vec<IndexedUser>, configured
         let fresh = fresh_relays(&subscribed, candidates);
         if !fresh.is_empty() {
             info!(new_relays = fresh.len(), "index sync: relay list update");
-            subscribe_on(&subs, &users, since, fresh, &mut subscribed);
+            subscribe_on(&*subs, &users, since, fresh.clone(), &mut subscribed);
+            backfill_round(&subs, &ndb, "relay list update", &users, since, fresh);
         }
     }
 }
@@ -425,6 +599,68 @@ mod tests {
     #[test]
     fn index_filters_no_users_no_filters() {
         assert!(index_filters(&[], 1).is_empty());
+        assert!(history_filters(&[], 1).is_empty());
+    }
+
+    #[test]
+    fn history_filters_one_user() {
+        let u = user();
+        let now = 1_700_000_000;
+        let reqs = history_filters(std::slice::from_ref(&u), now);
+        assert_eq!(reqs.len(), 1, "one chunk");
+        let filters = &reqs[0];
+        assert_eq!(filters.len(), 2);
+        let pk = hex::encode(u.pubkey);
+
+        let authored = &filters[0];
+        assert_eq!(kinds_of(authored), sorted(&AUTHORED_KINDS));
+        assert_eq!(json(authored)["authors"], serde_json::json!([pk]));
+        assert_eq!(authored.since(), None, "own events: whole history");
+        assert_eq!(authored.limit(), None);
+
+        let interactions = &filters[1];
+        assert_eq!(kinds_of(interactions), sorted(&INTERACTION_KINDS));
+        assert_eq!(json(interactions)["#p"], serde_json::json!([pk]));
+        assert_eq!(
+            interactions.since(),
+            Some(now - INTERACTION_HISTORY_SECS),
+            "interactions: the last year"
+        );
+        assert_eq!(interactions.limit(), None);
+    }
+
+    #[test]
+    fn history_filters_since_saturates_near_epoch() {
+        let reqs = history_filters(&[user()], 5);
+        assert_eq!(reqs[0][1].since(), Some(0));
+    }
+
+    #[test]
+    fn history_req_filters_are_capped_history() {
+        let now = 1_700_000_000;
+        let reqs = history_req_filters(&[user()], now);
+        assert_eq!(reqs.len(), 2);
+        let parsed: Vec<serde_json::Value> = reqs
+            .iter()
+            .map(|r| serde_json::from_str(r).unwrap())
+            .collect();
+        for req in &parsed {
+            assert_eq!(req["limit"], REQ_FALLBACK_LIMIT);
+        }
+        assert!(parsed[0].get("since").is_none());
+        assert_eq!(parsed[1]["since"], now - INTERACTION_HISTORY_SECS);
+    }
+
+    #[test]
+    fn history_filters_chunk_like_live() {
+        let users: Vec<IndexedUser> = (0..450).map(|_| user()).collect();
+        let live = index_filters(&users, 1_700_000_000);
+        let history = history_filters(&users, 1_700_000_000);
+        assert_eq!(history.len(), live.len());
+        for (l, h) in live.iter().zip(&history) {
+            assert_eq!(json(&l[0])["authors"], json(&h[0])["authors"]);
+            assert_eq!(json(&l[1])["#p"], json(&h[1])["#p"]);
+        }
     }
 
     #[tokio::test]
@@ -615,25 +851,54 @@ mod tests {
         }
     }
 
-    /// Records every `set_live` call as `(id, relay)`.
+    /// Records every `declare` call as `(id, relay)`, and counts `settled`
+    /// waits (which resolve at once).
     #[derive(Clone, Default)]
-    struct Recorder(Arc<Mutex<Vec<(String, String)>>>);
+    struct Recorder {
+        declared: Arc<Mutex<Vec<(String, String)>>>,
+        settles: Arc<Mutex<usize>>,
+        fetched: Arc<Mutex<Vec<String>>>,
+    }
 
-    impl LiveSubs for Recorder {
-        fn set_live(&self, id: String, relay: &RelayUrl, filters: Vec<Filter>) {
-            assert_eq!(filters.len(), 2, "authored + interactions per REQ");
-            self.0.lock().unwrap().push((id, relay.to_string()));
+    impl IndexSubs for Recorder {
+        fn declare(&self, id: String, relay: &RelayUrl, live: Vec<Filter>, history: Vec<Filter>) {
+            assert_eq!(live.len(), 2, "authored + interactions per REQ");
+            assert_eq!(history.len(), 2, "authored + interactions history");
+            assert!(live.iter().all(|f| f.since().is_some()));
+            assert_eq!(history[0].since(), None, "authored history unbounded");
+            assert!(history[1].since() < live[1].since());
+            self.declared.lock().unwrap().push((id, relay.to_string()));
+        }
+
+        fn settled(&self) -> impl Future<Output = ()> + Send {
+            *self.settles.lock().unwrap() += 1;
+            std::future::ready(())
+        }
+
+        fn fetch(
+            &self,
+            _ndb: Ndb,
+            relay: RelayUrl,
+            filters: Vec<String>,
+        ) -> impl Future<Output = usize> + Send + 'static {
+            assert_eq!(filters.len(), 2, "authored + interactions REQs");
+            self.fetched.lock().unwrap().push(relay.to_string());
+            std::future::ready(0)
         }
     }
 
     impl Recorder {
         fn relays(&self) -> HashSet<String> {
-            self.0
+            self.declared
                 .lock()
                 .unwrap()
                 .iter()
                 .map(|(_, r)| r.clone())
                 .collect()
+        }
+
+        fn settles(&self) -> usize {
+            *self.settles.lock().unwrap()
         }
     }
 
@@ -663,7 +928,7 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert_eq!(
-            *subs.0.lock().unwrap(),
+            *subs.declared.lock().unwrap(),
             vec![(
                 "index-0".to_string(),
                 "wss://configured.example.com".to_string()
@@ -688,7 +953,27 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         // The already-subscribed configured relay isn't re-declared.
-        assert_eq!(subs.0.lock().unwrap().len(), 3);
+        assert_eq!(subs.declared.lock().unwrap().len(), 3);
+        // One settle wait for the startup round, one for the update.
+        while subs.settles() < 2 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "settle waits: {}",
+                subs.settles()
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        // Each newly subscribed relay got the REQ fallback exactly once.
+        let mut fetched = subs.fetched.lock().unwrap().clone();
+        fetched.sort();
+        assert_eq!(
+            fetched,
+            vec![
+                "wss://configured.example.com",
+                "wss://r.example.com",
+                "wss://w.example.com"
+            ]
+        );
         handle.abort();
     }
 
@@ -699,18 +984,18 @@ mod tests {
         let u = user();
         // A refused port: the Session retries in the background, never panics.
         let relay = RelayUrl::parse("ws://127.0.0.1:1").unwrap();
-        for (chunk, filters) in index_filters(std::slice::from_ref(&u), 0)
-            .into_iter()
-            .enumerate()
-        {
-            session.set_live(subscription_id(chunk), &relay, filters);
+        let users = std::slice::from_ref(&u);
+        let live = index_filters(users, 1_700_000_000);
+        let history = history_filters(users, 1_700_000_000);
+        for (chunk, (live, history)) in live.into_iter().zip(history).enumerate() {
+            session.declare(subscription_id(chunk), &relay, live, history);
         }
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        session.drop_subscription(subscription_id(0));
-        // No history filters were declared, so there is nothing to settle.
-        tokio::time::timeout(std::time::Duration::from_secs(5), session.wait_for_sync())
+        // The backfill's refused connects give up after the Session's
+        // retries (~3s of backoff), and that counts as settled.
+        tokio::time::timeout(std::time::Duration::from_secs(30), session.settled())
             .await
-            .expect("wait_for_sync resolves with no backfills");
+            .expect("settled resolves once the failing backfill gives up");
+        session.drop_subscription(subscription_id(0));
         drop(session);
     }
 }

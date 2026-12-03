@@ -42,6 +42,7 @@ mod pfp;
 #[cfg(test)]
 mod query_bench;
 mod relay_pool;
+mod relay_req;
 mod render;
 mod sitemap;
 #[cfg(test)]
@@ -51,6 +52,7 @@ mod unknowns;
 use config::Config;
 use nostrdb_net::relay::sync::Session;
 use relay_pool::RelayPool;
+use relay_req::RelayBackoff;
 
 const FRONTEND_CSS: &str = include_str!("../assets/damus.css");
 const POETSEN_FONT: &[u8] = include_bytes!("../fonts/PoetsenOne-Regular.ttf");
@@ -922,12 +924,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Index sync owns its own websockets (a nostrdb_net Session); without
     // indexed users nothing is opened. Context backfill subscribes to ndb
     // first, so it sees every note index sync brings in, and fetches
-    // parents, quotes and profiles through the relay pool in every mode.
+    // parents, quotes and profiles in every mode over its own nostrdb_net
+    // connections; the relay pool is left to gateway request-time fetching.
+    // Both honor relay rate limits through one shared backoff: a relay's
+    // read budget is per client, not per caller.
     if !config.users.is_empty() {
-        backfill::spawn(ndb.clone(), relay_pool.clone(), config.users.clone());
+        let backoff = RelayBackoff::new();
+        let relays: Vec<nostr::RelayUrl> = config
+            .relays
+            .iter()
+            .filter_map(|r| nostr::RelayUrl::parse(r).ok())
+            .collect();
+        backfill::spawn(ndb.clone(), relays, backoff.clone(), config.users.clone());
         index_sync::spawn(
             ndb.clone(),
-            Session::new(ndb.clone()),
+            index_sync::SessionSubs {
+                session: Session::new(ndb.clone()),
+                backoff,
+            },
             config.users.clone(),
             &config.relays,
         );

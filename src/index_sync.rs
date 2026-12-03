@@ -26,7 +26,9 @@
 //! [`REQ_FALLBACK_LIMIT`] (the newest events), straight into nostrdb. On a
 //! relay that does speak NIP-77 this re-sends at most that many events,
 //! which nostrdb dedups. It runs once per round, not on reconnect: there the
-//! live REQs, re-sent with `since = startup`, cover the gap.
+//! live REQs, re-sent with `since = startup`, cover the gap. The fallback
+//! is [`relay_req::req_backfill`], so a relay that rate-limits it is waited
+//! out and resumed from the closed filter, not abandoned.
 //!
 //! Parents, quotes and the profiles of people who show up are not requested
 //! here (that is the context backfill).
@@ -39,9 +41,10 @@
 //! events, which nostrdb dedups.
 
 use crate::config::IndexedUser;
+use crate::relay_req::{self, RelayBackoff};
 use nostr::prelude::RelayUrl;
 use nostrdb::{Filter, Ndb, Note, Transaction};
-use nostrdb_net::relay::sync::{Relay as SyncRelay, Session};
+use nostrdb_net::relay::sync::Session;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::Arc;
@@ -176,13 +179,23 @@ pub trait IndexSubs: Send + Sync + 'static {
     ) -> impl Future<Output = usize> + Send + 'static;
 }
 
-impl IndexSubs for Session {
+/// The production [`IndexSubs`]: a [`Session`] for live subscriptions and
+/// negentropy, and [`relay_req::req_backfill`] for the `REQ` fallback,
+/// which honors relay rate limits through `backoff` (shared with context
+/// backfill, since a relay's read budget is per client).
+pub struct SessionSubs {
+    pub session: Session,
+    pub backoff: RelayBackoff,
+}
+
+impl IndexSubs for SessionSubs {
     fn declare(&self, id: String, relay: &RelayUrl, live: Vec<Filter>, history: Vec<Filter>) {
-        self.set_subscription(id, relay.as_str(), live, history);
+        self.session
+            .set_subscription(id, relay.as_str(), live, history);
     }
 
     fn settled(&self) -> impl Future<Output = ()> + Send {
-        self.wait_for_sync()
+        self.session.wait_for_sync()
     }
 
     fn fetch(
@@ -191,34 +204,13 @@ impl IndexSubs for Session {
         relay: RelayUrl,
         filters: Vec<String>,
     ) -> impl Future<Output = usize> + Send + 'static {
-        req_backfill(ndb, relay, filters)
-    }
-}
-
-/// One short-lived connection to `relay` that `REQ`s each filter and ingests
-/// what comes back into `ndb`, waiting until it is queryable. Errors are
-/// logged, not returned: this is best-effort history.
-async fn req_backfill(ndb: Ndb, relay: RelayUrl, filters: Vec<String>) -> usize {
-    // The `Box<dyn Error>`s here are `!Send`: turn each into a string inside
-    // its match arm, before the next `.await`.
-    let mut conn = match SyncRelay::connect(relay.as_str()).await {
-        Ok(conn) => conn,
-        Err(err) => {
-            warn!("index sync: REQ backfill: {relay}: {err}");
-            return 0;
-        }
-    };
-    let mut events = 0;
-    for filter in &filters {
-        match conn.sync_into(&ndb, filter).await {
-            Ok(ids) => events += ids.len(),
-            Err(err) => {
-                warn!("index sync: REQ backfill: {relay}: {err}");
-                break;
-            }
+        let backoff = self.backoff.clone();
+        async move {
+            relay_req::req_backfill(ndb, relay, filters, backoff)
+                .await
+                .events
         }
     }
-    events
 }
 
 /// One NIP-65 `r` tag: `["r", url]` or `["r", url, marker]`.
@@ -980,7 +972,10 @@ mod tests {
     #[tokio::test]
     async fn session_against_unreachable_relay_is_harmless() {
         let ndb = temp_ndb("index-sync-session");
-        let session = Session::new(ndb.clone());
+        let session = SessionSubs {
+            session: Session::new(ndb.clone()),
+            backoff: RelayBackoff::new(),
+        };
         let u = user();
         // A refused port: the Session retries in the background, never panics.
         let relay = RelayUrl::parse("ws://127.0.0.1:1").unwrap();
@@ -995,7 +990,7 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(30), session.settled())
             .await
             .expect("settled resolves once the failing backfill gives up");
-        session.drop_subscription(subscription_id(0));
+        session.session.drop_subscription(subscription_id(0));
         drop(session);
     }
 }

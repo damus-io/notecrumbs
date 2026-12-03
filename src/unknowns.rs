@@ -69,7 +69,6 @@ impl UnknownIds {
     }
 
     /// The ids collected so far.
-    #[cfg(test)]
     pub fn ids(&self) -> impl Iterator<Item = &UnknownId> {
         self.ids.keys()
     }

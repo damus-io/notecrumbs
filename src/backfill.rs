@@ -2,46 +2,54 @@
 //!
 //! Index sync ([`crate::index_sync`]) brings in the indexed users' own notes
 //! and everything that tags them, but their pages need more than that: the
-//! notes they reply to and quote, the kind 0 profile of every author who
-//! shows up, and the indexed users' follows' profiles. In personal mode
-//! nothing is fetched on request, so this module fills that context in ahead
-//! of time, in every mode.
+//! notes they reply to and quote, and the kind 0 profile of every author
+//! who shows up. In personal mode nothing is fetched on request, so this
+//! module fills that context in ahead of time, in every mode.
 //!
 //! **What triggers it.** A local nostrdb subscription on the same history
 //! filters index sync backfills ([`index_sync::history_filters`]), opened
 //! before index sync starts so every note it ingests is seen here, plus one
 //! startup pass over what ndb already holds for each user (the newest
-//! [`STARTUP_NOTES_PER_USER`] authored and the newest as many interactions,
-//! and their newest contact list), so a db synced before this existed gets
-//! its context too.
+//! [`STARTUP_NOTES_PER_USER`] authored and the newest as many
+//! interactions), so a db synced before this existed gets its context too.
 //!
 //! **Batching.** A cold start ingests on the order of ten thousand notes in
 //! half a minute, so notes are gathered for up to [`BATCH_WINDOW`] or
 //! [`BATCH_MAX_NOTES`] notes, whichever comes first, and batches run one at
-//! a time. For each batch, [`batch_unknowns`] collects what is missing
-//! ([`UnknownIds::collect_note_context`], plus the follows of an indexed
-//! user's newest kind 3), and [`render::fetch_unknowns_from`] fetches it in
-//! filters of at most [`IDS_PER_FETCH`] ids. A second pass over the same
-//! notes picks up what the first made findable: the authors of the parents
-//! and quotes that just arrived.
+//! a time, starting at least [`BATCH_GAP`] apart so a backlog doesn't turn
+//! into back-to-back reads from the same relays. For each batch,
+//! [`batch_unknowns`] collects what is missing
+//! ([`UnknownIds::collect_note_context`]), and a [`RelayReq`] per target
+//! relay fetches it in filters of at most [`IDS_PER_FETCH`] ids, all relays
+//! at once. The configured relays' connections stay open between batches;
+//! a hint relay's lasts one batch. A second pass over the same notes picks up what
+//! the first made findable: the authors of the parents and quotes that just
+//! arrived.
 //!
-//! Every id is requested once per process (until [`TRIED_MAX`] ids have
-//! been tried, when the record starts over), so a thread with a root no
-//! relay has doesn't re-request it with every reply.
+//! **Rate limits.** A relay that rate-limits a fetch is held in the
+//! [`RelayBackoff`] shared with index sync's `REQ` fallback, and batches
+//! skip it until the hold runs out rather than wait, so the other relays
+//! keep answering. An id counts as tried only once some relay has answered
+//! its filter with `EOSE`. When no relay did (each was held, closed it, or
+//! timed out), its ids stay untried and the batch runs again after
+//! [`RETRY_DELAY`], up to [`MAX_BATCH_RETRIES`] times.
+//!
+//! An answered id is requested once per process (until [`TRIED_MAX`] ids
+//! have been tried, when the record starts over), so a thread with a root
+//! no relay has doesn't re-request it with every reply.
 
 use crate::config::IndexedUser;
 use crate::index_sync::{self, AUTHORED_KINDS, INTERACTION_KINDS};
-use crate::relay_pool::RelayPool;
-use crate::render;
+use crate::relay_req::{RelayBackoff, RelayReq};
 use crate::unknowns::{UnknownId, UnknownIds};
 use nostr::RelayUrl;
-use nostr_sdk::async_utility::futures_util::StreamExt;
-use nostrdb::{Filter, Ndb, Note, NoteKey, Subscription, Transaction};
-use std::collections::HashSet;
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use nostr_sdk::async_utility::futures_util::{future::join_all, StreamExt};
+use nostrdb::{Filter, Ndb, NoteKey, Subscription, Transaction};
+use std::collections::{HashSet, VecDeque};
+use std::time::Duration;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tracing::{debug, error, info, warn};
 
 /// How long a batch waits for more notes after its first one arrives.
@@ -50,17 +58,26 @@ pub const BATCH_WINDOW: Duration = Duration::from_secs(2);
 /// Notes per batch: a batch is cut at this many even inside its window.
 pub const BATCH_MAX_NOTES: usize = 100;
 
+/// The least time between the starts of two batches.
+pub const BATCH_GAP: Duration = Duration::from_secs(1);
+
+/// How long a batch with unanswered ids waits before it runs again.
+pub const RETRY_DELAY: Duration = Duration::from_secs(60);
+
+/// How many times a batch with unanswered ids runs again before its
+/// unanswered ids are left to whichever later batch needs them.
+pub const MAX_BATCH_RETRIES: u32 = 3;
+
 /// How many of each indexed user's newest notes, and of the newest notes
 /// tagging them, the startup pass covers.
 pub const STARTUP_NOTES_PER_USER: usize = 500;
 
-/// Ids per fetch, so a follow list of thousands doesn't become one filter
-/// relays reject.
+/// Ids per fetch, so one filter never gets big enough for relays to reject.
 pub const IDS_PER_FETCH: usize = 200;
 
 /// Relay hints a batch adds to the configured relays. Hints come from
-/// strangers' notes and each one joins the relay pool for good, so a batch
-/// takes only a few.
+/// strangers' notes, and each is a new connection for one batch, so a
+/// batch takes only a few.
 const MAX_HINT_RELAYS: usize = 4;
 
 /// Collect-and-fetch passes per batch: the first fetches parents, quotes
@@ -71,11 +88,17 @@ const FETCH_PASSES: usize = 2;
 /// Ids remembered as already requested before the record starts over.
 const TRIED_MAX: usize = 100_000;
 
-/// Start context backfill for `users`, fetching through `pool`. Subscribes
-/// to ndb synchronously, so call this *before* [`index_sync::spawn`] to see
-/// every note it brings in. `None` (and nothing started) when there are no
-/// users or the subscription fails.
-pub fn spawn(ndb: Ndb, pool: Arc<RelayPool>, users: Vec<IndexedUser>) -> Option<JoinHandle<()>> {
+/// Start context backfill for `users`, fetching from `relays` (plus a few
+/// hints per batch) and honoring the rate limits recorded in `backoff`.
+/// Subscribes to ndb synchronously, so call this *before*
+/// [`index_sync::spawn`] to see every note it brings in. `None` (and
+/// nothing started) when there are no users or the subscription fails.
+pub fn spawn(
+    ndb: Ndb,
+    relays: Vec<RelayUrl>,
+    backoff: RelayBackoff,
+    users: Vec<IndexedUser>,
+) -> Option<JoinHandle<()>> {
     if users.is_empty() {
         return None;
     }
@@ -97,7 +120,12 @@ pub fn spawn(ndb: Ndb, pool: Arc<RelayPool>, users: Vec<IndexedUser>) -> Option<
 
     let (tx, rx) = mpsc::unbounded_channel();
     tokio::spawn(pump(ndb.clone(), sub, tx));
-    Some(tokio::spawn(run(ndb, pool, users, rx)))
+    let relays = relays
+        .into_iter()
+        .map(|relay| RelayReq::new(relay, backoff.clone()))
+        .collect();
+    let backfill = Backfill::new(ndb, relays, backoff);
+    Some(tokio::spawn(backfill.run(users, rx)))
 }
 
 /// Move newly ingested note keys from the ndb subscription onto `tx`,
@@ -115,61 +143,177 @@ async fn pump(ndb: Ndb, sub: Subscription, tx: UnboundedSender<Vec<NoteKey>>) {
     error!("context backfill: note subscription ended");
 }
 
-async fn run(
-    ndb: Ndb,
-    pool: Arc<RelayPool>,
-    users: Vec<IndexedUser>,
-    mut rx: UnboundedReceiver<Vec<NoteKey>>,
-) {
-    let indexed: HashSet<[u8; 32]> = users.iter().map(|u| u.pubkey).collect();
-    let mut tried = HashSet::new();
+/// Notes whose context is fetched together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Batch {
+    keys: Vec<NoteKey>,
+    /// How many times this batch has already run.
+    retries: u32,
+    /// When it may run.
+    due: Instant,
+}
 
-    let started = Instant::now();
-    let startup = startup_keys(&ndb, &users);
-    let mut requested = 0;
-    for batch in startup.chunks(BATCH_MAX_NOTES) {
-        requested += backfill_batch(&ndb, &pool, &indexed, &mut tried, batch).await;
-    }
-    info!(
-        notes = startup.len(),
-        requested,
-        elapsed_ms = started.elapsed().as_millis() as u64,
-        "context backfill: startup pass done"
-    );
-
-    while let Some(batch) = next_batch(&mut rx).await {
-        backfill_batch(&ndb, &pool, &indexed, &mut tried, &batch).await;
+impl Batch {
+    fn new(keys: Vec<NoteKey>) -> Self {
+        Batch {
+            keys,
+            retries: 0,
+            due: Instant::now(),
+        }
     }
 }
 
-/// The next batch from `rx`: wait for a first set of keys, then take more
-/// until [`BATCH_WINDOW`] has passed or [`BATCH_MAX_NOTES`] are in hand.
-/// `None` once the sender is gone and everything has been taken.
-async fn next_batch(rx: &mut UnboundedReceiver<Vec<NoteKey>>) -> Option<Vec<NoteKey>> {
-    let mut batch = rx.recv().await?;
-    let deadline = tokio::time::Instant::now() + BATCH_WINDOW;
+/// What one batch fetched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BatchOutcome {
+    /// Ids requested.
+    requested: usize,
+    /// Ids no relay answered, left out of the tried set.
+    unanswered: usize,
+}
+
+/// The context backfill task's state.
+struct Backfill {
+    ndb: Ndb,
+    /// The configured relays, connections kept open between batches.
+    relays: Vec<RelayReq>,
+    backoff: RelayBackoff,
+    /// Ids some relay has answered: not requested again.
+    tried: HashSet<UnknownId>,
+    /// Batches with unanswered ids, in the order they come due.
+    retries: VecDeque<Batch>,
+    last_start: Option<Instant>,
+}
+
+impl Backfill {
+    fn new(ndb: Ndb, relays: Vec<RelayReq>, backoff: RelayBackoff) -> Self {
+        Backfill {
+            ndb,
+            relays,
+            backoff,
+            tried: HashSet::new(),
+            retries: VecDeque::new(),
+            last_start: None,
+        }
+    }
+
+    async fn run(mut self, users: Vec<IndexedUser>, mut rx: UnboundedReceiver<Vec<NoteKey>>) {
+        let started = std::time::Instant::now();
+        let startup = startup_keys(&self.ndb, &users);
+        let mut requested = 0;
+        for keys in startup.chunks(BATCH_MAX_NOTES) {
+            requested += self.run_batch(Batch::new(keys.to_vec())).await;
+        }
+        info!(
+            notes = startup.len(),
+            requested,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "context backfill: startup pass done"
+        );
+
+        while let Some(batch) = next_work(&mut rx, &mut self.retries).await {
+            self.run_batch(batch).await;
+        }
+    }
+
+    /// Wait out [`BATCH_GAP`], fetch `batch`'s context, and queue it to run
+    /// again if some of its ids went unanswered. Returns how many ids were
+    /// requested.
+    async fn run_batch(&mut self, batch: Batch) -> usize {
+        if let Some(last) = self.last_start {
+            tokio::time::sleep_until(last + BATCH_GAP).await;
+        }
+        self.last_start = Some(Instant::now());
+
+        let outcome = backfill_batch(
+            &self.ndb,
+            &mut self.relays,
+            &self.backoff,
+            &mut self.tried,
+            &batch.keys,
+        )
+        .await;
+        if outcome.unanswered > 0 {
+            if batch.retries < MAX_BATCH_RETRIES {
+                info!(
+                    unanswered = outcome.unanswered,
+                    retry = batch.retries + 1,
+                    "context backfill: no relay answered some ids, batch requeued"
+                );
+                self.retries.push_back(Batch {
+                    keys: batch.keys,
+                    retries: batch.retries + 1,
+                    due: Instant::now() + RETRY_DELAY,
+                });
+            } else {
+                warn!(
+                    unanswered = outcome.unanswered,
+                    "context backfill: no relay answered some ids, giving up on this batch"
+                );
+            }
+        }
+        outcome.requested
+    }
+}
+
+/// The next batch to run: a requeued batch once it is due, else the next
+/// batch from `rx` ([`gather`]). `None` once the sender is gone and
+/// nothing is left in either.
+async fn next_work(
+    rx: &mut UnboundedReceiver<Vec<NoteKey>>,
+    retries: &mut VecDeque<Batch>,
+) -> Option<Batch> {
+    let Some(due) = retries.front().map(|b| b.due) else {
+        let first = rx.recv().await?;
+        return Some(Batch::new(gather(rx, first).await));
+    };
+    if due <= Instant::now() {
+        return retries.pop_front();
+    }
+    // `recv` is cancel-safe, so losing the race to the timer drops nothing.
+    tokio::select! {
+        first = rx.recv() => match first {
+            Some(first) => Some(Batch::new(gather(rx, first).await)),
+            None => {
+                tokio::time::sleep_until(due).await;
+                retries.pop_front()
+            }
+        },
+        () = tokio::time::sleep_until(due) => retries.pop_front(),
+    }
+}
+
+/// `first`, plus more keys from `rx` until [`BATCH_WINDOW`] has passed or
+/// [`BATCH_MAX_NOTES`] are in hand.
+async fn gather(rx: &mut UnboundedReceiver<Vec<NoteKey>>, first: Vec<NoteKey>) -> Vec<NoteKey> {
+    let mut batch = first;
+    let deadline = Instant::now() + BATCH_WINDOW;
     while batch.len() < BATCH_MAX_NOTES {
         match tokio::time::timeout_at(deadline, rx.recv()).await {
             Ok(Some(more)) => batch.extend(more),
             Ok(None) | Err(_) => break,
         }
     }
-    Some(batch)
+    batch
 }
 
-/// Fetch the context of the notes at `keys`, skipping ids in `tried` and
-/// recording the rest there. Returns how many ids were requested.
+/// Fetch the context of the notes at `keys`, skipping ids in `tried`. Ids
+/// some relay answered stay in `tried`; the rest are taken back out, so a
+/// later batch asks for them again.
 async fn backfill_batch(
     ndb: &Ndb,
-    pool: &Arc<RelayPool>,
-    indexed: &HashSet<[u8; 32]>,
+    relays: &mut [RelayReq],
+    backoff: &RelayBackoff,
     tried: &mut HashSet<UnknownId>,
     keys: &[NoteKey],
-) -> usize {
+) -> BatchOutcome {
     let mut requested = 0;
+    // Kept in `tried` until the batch ends, so the second pass doesn't ask
+    // again right away for what the first couldn't get.
+    let mut unanswered = Vec::new();
     for _ in 0..FETCH_PASSES {
         let mut unknowns = match Transaction::new(ndb) {
-            Ok(txn) => batch_unknowns(ndb, &txn, keys, indexed),
+            Ok(txn) => batch_unknowns(ndb, &txn, keys),
             Err(err) => {
                 warn!("context backfill: {err}");
                 break;
@@ -184,94 +328,133 @@ async fn backfill_batch(
         }
         requested += unknowns.ids_len();
 
-        let targets = fetch_targets(pool.default_relays(), &unknowns);
-        for chunk in unknowns.split(IDS_PER_FETCH) {
-            if let Err(err) = render::fetch_unknowns_from(pool, ndb, chunk, targets.clone()).await {
-                warn!("context backfill: fetch failed: {err}");
+        let configured: Vec<&RelayUrl> = relays.iter().map(RelayReq::relay).collect();
+        let hints = hint_relays(&configured, &unknowns);
+        let chunks = unknowns.split(IDS_PER_FETCH);
+        let answered = fetch_chunks(ndb, relays, hints, backoff, &chunks).await;
+        for (chunk, answered) in chunks.iter().zip(answered) {
+            if !answered {
+                unanswered.extend(chunk.ids().cloned());
             }
         }
+    }
+    for id in &unanswered {
+        tried.remove(id);
     }
     metrics::counter!(
         "notecrumbs_context_backfill_requested_total",
         requested as u64
     );
-    debug!(notes = keys.len(), requested, "context backfill: batch");
-    requested
+    debug!(
+        notes = keys.len(),
+        requested,
+        unanswered = unanswered.len(),
+        "context backfill: batch"
+    );
+    BatchOutcome {
+        requested,
+        unanswered: unanswered.len(),
+    }
 }
 
-/// The configured relays, plus up to [`MAX_HINT_RELAYS`] of the relay hints
-/// `unknowns` carries. Unlike [`render::fetch_unknowns`], hints add to the
-/// configured relays rather than replace them: a batch mixes many notes,
-/// and one note's hint says nothing about where the rest live.
-fn fetch_targets(configured: &[RelayUrl], unknowns: &UnknownIds) -> Vec<RelayUrl> {
-    let mut targets = configured.to_vec();
+/// Every chunk's filters as wire JSON, flattened, with the chunk each came
+/// from.
+struct ChunkFilters {
+    json: Vec<String>,
+    /// Per filter in `json`: the index of its chunk.
+    chunk: Vec<usize>,
+}
+
+/// Serialize `chunks`' filters. A separate sync fn so no `!Send`
+/// `nostrdb::Filter` is alive across [`fetch_chunks`]' awaits.
+fn chunk_filters(chunks: &[UnknownIds]) -> ChunkFilters {
+    let mut out = ChunkFilters {
+        json: Vec::new(),
+        chunk: Vec::new(),
+    };
+    for (i, chunk) in chunks.iter().enumerate() {
+        for filter in chunk.to_filters() {
+            match filter.json() {
+                Ok(json) => {
+                    out.json.push(json);
+                    out.chunk.push(i);
+                }
+                Err(err) => warn!("context backfill: can't serialize a filter: {err}"),
+            }
+        }
+    }
+    out
+}
+
+/// Request every chunk from the configured `relays` and the `hints`, one
+/// connection per relay, all relays at once, skipping any relay the
+/// backoff holds. Per chunk: whether some relay answered every one of its
+/// filters with `EOSE`.
+async fn fetch_chunks(
+    ndb: &Ndb,
+    relays: &mut [RelayReq],
+    hints: Vec<RelayUrl>,
+    backoff: &RelayBackoff,
+    chunks: &[UnknownIds],
+) -> Vec<bool> {
+    let filters = chunk_filters(chunks);
+    let mut hints: Vec<RelayReq> = hints
+        .into_iter()
+        .map(|relay| RelayReq::new(relay, backoff.clone()))
+        .collect();
+    let outcomes = join_all(
+        relays
+            .iter_mut()
+            .chain(hints.iter_mut())
+            .map(|relay| relay.fetch(ndb, &filters.json, 0)),
+    )
+    .await;
+    let mut answered = vec![false; filters.json.len()];
+    for outcome in outcomes {
+        for (any, answered_here) in answered.iter_mut().zip(outcome.answered) {
+            *any |= answered_here;
+        }
+    }
+    let mut chunk_answered = vec![true; chunks.len()];
+    for (&chunk, answered) in filters.chunk.iter().zip(answered) {
+        chunk_answered[chunk] &= answered;
+    }
+    chunk_answered
+}
+
+/// Up to [`MAX_HINT_RELAYS`] of the relay hints `unknowns` carries that
+/// aren't `configured`, in a stable order. Unlike
+/// [`crate::render::fetch_unknowns`], hints add to the configured relays
+/// rather than replace them: a batch mixes many notes, and one note's hint
+/// says nothing about where the rest live.
+fn hint_relays(configured: &[&RelayUrl], unknowns: &UnknownIds) -> Vec<RelayUrl> {
     let mut hints: Vec<RelayUrl> = unknowns
         .relay_hints()
         .into_iter()
-        .filter(|hint| !configured.contains(hint))
+        .filter(|hint| !configured.contains(&hint))
         .collect();
     hints.sort_by(|a, b| a.as_str().cmp(b.as_str()));
-    targets.extend(hints.into_iter().take(MAX_HINT_RELAYS));
-    targets
+    hints.truncate(MAX_HINT_RELAYS);
+    hints
 }
 
 /// What the notes at `keys` need that ndb doesn't have: each note's
 /// context ([`UnknownIds::collect_note_context`]: author, reply parents,
-/// mentions, quotes), and, for an indexed user's newest contact list, the
-/// profile of everyone they follow.
-pub fn batch_unknowns(
-    ndb: &Ndb,
-    txn: &Transaction,
-    keys: &[NoteKey],
-    indexed: &HashSet<[u8; 32]>,
-) -> UnknownIds {
+/// mentions, quotes).
+pub fn batch_unknowns(ndb: &Ndb, txn: &Transaction, keys: &[NoteKey]) -> UnknownIds {
     let mut unknowns = UnknownIds::new();
     for &key in keys {
         let Ok(note) = ndb.get_note_by_key(txn, key) else {
             continue;
         };
         unknowns.collect_note_context(ndb, txn, &note);
-        if note.kind() == CONTACTS_KIND
-            && indexed.contains(note.pubkey())
-            && is_newest_contact_list(ndb, txn, &note)
-        {
-            collect_follows(ndb, txn, &note, &mut unknowns);
-        }
     }
     unknowns
 }
 
-const CONTACTS_KIND: u32 = 3;
-
-/// Whether `contacts` is its author's newest kind 3 in ndb. An older list
-/// arriving from history says nothing about whom they follow now.
-fn is_newest_contact_list(ndb: &Ndb, txn: &Transaction, contacts: &Note) -> bool {
-    let filter = Filter::new()
-        .authors([contacts.pubkey()])
-        .kinds([CONTACTS_KIND as u64])
-        .limit(1)
-        .build();
-    ndb.query(txn, &[filter], 1)
-        .ok()
-        .and_then(|results| results.into_iter().next())
-        .is_some_and(|newest| newest.note.id() == contacts.id())
-}
-
-/// Every followed pubkey (`p` tag) in `contacts` that has no profile in ndb.
-fn collect_follows(ndb: &Ndb, txn: &Transaction, contacts: &Note, unknowns: &mut UnknownIds) {
-    for tag in contacts.tags() {
-        if tag.count() < 2 || tag.get_str(0) != Some("p") {
-            continue;
-        }
-        if let Some(pk) = tag.get_id(1) {
-            unknowns.add_profile_if_missing(ndb, txn, pk);
-        }
-    }
-}
-
 /// The notes the startup pass covers, deduped: per user, the newest
-/// [`STARTUP_NOTES_PER_USER`] authored notes, the newest contact list, and
-/// the newest [`STARTUP_NOTES_PER_USER`] notes tagging them.
+/// [`STARTUP_NOTES_PER_USER`] authored notes and the newest
+/// [`STARTUP_NOTES_PER_USER`] notes tagging them.
 fn startup_keys(ndb: &Ndb, users: &[IndexedUser]) -> Vec<NoteKey> {
     let txn = match Transaction::new(ndb) {
         Ok(txn) => txn,
@@ -290,11 +473,6 @@ fn startup_keys(ndb: &Ndb, users: &[IndexedUser]) -> Vec<NoteKey> {
                 .authors(pk)
                 .kinds(AUTHORED_KINDS.map(u64::from))
                 .limit(limit)
-                .build(),
-            Filter::new()
-                .authors(pk)
-                .kinds([CONTACTS_KIND as u64])
-                .limit(1)
                 .build(),
             Filter::new()
                 .pubkeys(pk)
@@ -319,7 +497,8 @@ fn startup_keys(ndb: &Ndb, users: &[IndexedUser]) -> Vec<NoteKey> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostr::prelude::{EventBuilder, Keys, Kind, Metadata, Tag};
+    use crate::relay_req::fake_relay::{FakeRelay, Reply};
+    use nostr::prelude::{EventBuilder, Keys, Metadata, Tag};
     use nostr::util::JsonUtil;
     use nostr::Event;
 
@@ -414,7 +593,7 @@ mod tests {
         .await;
 
         let txn = Transaction::new(&ndb).unwrap();
-        let unknowns = batch_unknowns(&ndb, &txn, &keys[2..], &HashSet::new());
+        let unknowns = batch_unknowns(&ndb, &txn, &keys[2..]);
         let mut expected = vec![
             format!("note:{}", hex::encode(missing_parent)),
             format!("note:{}", hex::encode(missing_quote)),
@@ -425,103 +604,153 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn batch_unknowns_fetches_indexed_users_follows() {
-        let ndb = temp_ndb("backfill-follows");
-        let owner = Keys::generate();
-        let follows: Vec<Keys> = (0..3).map(|_| Keys::generate()).collect();
-
-        let owner_profile = profile(&owner);
-        let known_profile = profile(&follows[0]);
-        let contacts = EventBuilder::new(Kind::ContactList, "")
-            .tags(follows.iter().map(|k| Tag::public_key(k.public_key())))
-            .sign_with_keys(&owner)
-            .unwrap();
-        let keys = ingest(&ndb, &[&owner_profile, &known_profile, &contacts]).await;
-        let contacts_key = &keys[2..];
-
-        let txn = Transaction::new(&ndb).unwrap();
-        let indexed: HashSet<[u8; 32]> = [owner.public_key().to_bytes()].into();
-        let unknowns = batch_unknowns(&ndb, &txn, contacts_key, &indexed);
-        let mut expected: Vec<String> = follows[1..]
-            .iter()
-            .map(|k| format!("profile:{}", k.public_key().to_hex()))
-            .collect();
-        expected.sort();
-        assert_eq!(sorted(&unknowns), expected, "2 follows lack a profile");
-
-        // Someone else's follows aren't ours to fetch.
-        let unknowns = batch_unknowns(&ndb, &txn, contacts_key, &HashSet::new());
-        assert!(unknowns.is_empty());
-    }
-
-    #[tokio::test]
-    async fn batch_unknowns_ignores_stale_contact_lists() {
-        let ndb = temp_ndb("backfill-stale-follows");
-        let owner = Keys::generate();
-        let old_follow = Keys::generate();
-        let contact_list = |created_at: u64, follow: &Keys| {
-            EventBuilder::new(Kind::ContactList, "")
-                .tags([Tag::public_key(follow.public_key())])
-                .custom_created_at(nostr::Timestamp::from(created_at))
-                .sign_with_keys(&owner)
-                .unwrap()
-        };
-        let old = contact_list(1_700_000_000, &old_follow);
-        let new = contact_list(1_700_000_100, &owner);
-        let keys = ingest(&ndb, &[&profile(&owner), &old, &new]).await;
-
-        let txn = Transaction::new(&ndb).unwrap();
-        let indexed: HashSet<[u8; 32]> = [owner.public_key().to_bytes()].into();
-        let unknowns = batch_unknowns(&ndb, &txn, &keys[1..2], &indexed);
-        assert!(unknowns.is_empty(), "an older contact list is skipped");
-    }
-
-    #[tokio::test]
-    async fn next_batch_gathers_until_sender_closes() {
+    async fn next_work_gathers_until_sender_closes() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         tx.send(vec![NoteKey::new(1)]).unwrap();
         tx.send(vec![NoteKey::new(2), NoteKey::new(3)]).unwrap();
         drop(tx);
-        let batch = next_batch(&mut rx).await.expect("a batch");
+        let mut retries = VecDeque::new();
+        let batch = next_work(&mut rx, &mut retries).await.expect("a batch");
         assert_eq!(
-            batch,
+            batch.keys,
             vec![NoteKey::new(1), NoteKey::new(2), NoteKey::new(3)]
         );
-        assert!(next_batch(&mut rx).await.is_none());
+        assert!(next_work(&mut rx, &mut retries).await.is_none());
     }
 
     #[tokio::test]
-    async fn next_batch_cuts_at_max_notes() {
+    async fn next_work_cuts_at_max_notes() {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let keys = |from: u64| (from..from + 60).map(NoteKey::new).collect::<Vec<_>>();
         tx.send(keys(0)).unwrap();
         tx.send(keys(60)).unwrap();
         tx.send(keys(120)).unwrap();
         drop(tx);
-        let batch = next_batch(&mut rx).await.expect("a batch");
-        assert_eq!(batch.len(), 120, "stops once it has {BATCH_MAX_NOTES}");
-        let rest = next_batch(&mut rx).await.expect("the rest");
-        assert_eq!(rest.len(), 60);
+        let mut retries = VecDeque::new();
+        let batch = next_work(&mut rx, &mut retries).await.expect("a batch");
+        assert_eq!(batch.keys.len(), 120, "stops once it has {BATCH_MAX_NOTES}");
+        let rest = next_work(&mut rx, &mut retries).await.expect("the rest");
+        assert_eq!(rest.keys.len(), 60);
+    }
+
+    fn retry(key: u64, due: Instant) -> Batch {
+        Batch {
+            keys: vec![NoteKey::new(key)],
+            retries: 1,
+            due,
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn next_work_takes_a_due_retry_first() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(vec![NoteKey::new(1)]).unwrap();
+        let mut retries = VecDeque::from([retry(9, Instant::now())]);
+        let batch = next_work(&mut rx, &mut retries).await.unwrap();
+        assert_eq!(batch.keys, vec![NoteKey::new(9)], "due retry first");
+        let batch = next_work(&mut rx, &mut retries).await.unwrap();
+        assert_eq!(batch.keys, vec![NoteKey::new(1)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn next_work_waits_for_a_pending_retry() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<Vec<NoteKey>>();
+        let start = Instant::now();
+        let mut retries = VecDeque::from([retry(9, start + RETRY_DELAY)]);
+        // New notes don't wait for the retry...
+        tx.send(vec![NoteKey::new(1)]).unwrap();
+        let batch = next_work(&mut rx, &mut retries).await.unwrap();
+        assert_eq!(batch.keys, vec![NoteKey::new(1)]);
+        assert!(start.elapsed() < RETRY_DELAY);
+        // ...and with none coming, the retry runs when it is due.
+        let batch = next_work(&mut rx, &mut retries).await.unwrap();
+        assert_eq!(batch.keys, vec![NoteKey::new(9)]);
+        assert_eq!(start.elapsed(), RETRY_DELAY);
+        // Sender gone and nothing queued: done.
+        drop(tx);
+        assert!(next_work(&mut rx, &mut retries).await.is_none());
+    }
+
+    /// A reply to a missing parent, by an author with a profile: its only
+    /// unknown is the parent.
+    async fn reply_to_missing(ndb: &Ndb, parent: [u8; 32]) -> Vec<NoteKey> {
+        let author = Keys::generate();
+        let reply = EventBuilder::text_note("re: gone")
+            .tags([tag(&["e", &hex::encode(parent), "", "root"])])
+            .sign_with_keys(&author)
+            .unwrap();
+        let keys = ingest(ndb, &[&profile(&author), &reply]).await;
+        keys[1..].to_vec()
+    }
+
+    #[tokio::test]
+    async fn backfill_batch_requeues_ids_no_relay_answered() {
+        let ndb = temp_ndb("backfill-requeue");
+        let parent = [0x33u8; 32];
+        let keys = reply_to_missing(&ndb, parent).await;
+        let relay =
+            FakeRelay::start(|_| Reply::Closed("rate-limited: busy (retry in 50ms)", None)).await;
+
+        let mut tried = HashSet::new();
+        let backoff = RelayBackoff::new();
+        let mut relays = [RelayReq::new(relay.relay_url(), backoff.clone())];
+        let outcome = backfill_batch(&ndb, &mut relays, &backoff, &mut tried, &keys).await;
+        assert_eq!(
+            outcome,
+            BatchOutcome {
+                requested: 1,
+                unanswered: 1
+            }
+        );
+        assert!(tried.is_empty(), "a rate-limited id stays untried");
+        assert_eq!(relay.reqs().len(), 1, "no waiting, no second pass ask");
+        assert!(backoff.not_before(relay.relay_url().as_str()).is_some());
+
+        // While the hold lasts, batches skip the relay.
+        let outcome = backfill_batch(&ndb, &mut relays, &backoff, &mut tried, &keys).await;
+        assert_eq!(outcome.unanswered, 1);
+        assert_eq!(relay.reqs().len(), 1, "held: not asked");
+    }
+
+    #[tokio::test]
+    async fn backfill_batch_marks_answered_ids_tried_and_keeps_its_connection() {
+        let ndb = temp_ndb("backfill-answered");
+        let (first, second) = ([0x44u8; 32], [0x55u8; 32]);
+        let first_keys = reply_to_missing(&ndb, first).await;
+        let second_keys = reply_to_missing(&ndb, second).await;
+        let relay = FakeRelay::start(|_| Reply::Eose).await;
+
+        let mut tried = HashSet::new();
+        let backoff = RelayBackoff::new();
+        let mut relays = [RelayReq::new(relay.relay_url(), backoff.clone())];
+        let outcome = backfill_batch(&ndb, &mut relays, &backoff, &mut tried, &first_keys).await;
+        assert_eq!(outcome.unanswered, 0);
+        assert_eq!(tried, HashSet::from([UnknownId::NoteId(first)]));
+
+        // Answered (even if empty): not asked again.
+        let outcome = backfill_batch(&ndb, &mut relays, &backoff, &mut tried, &first_keys).await;
+        assert_eq!(outcome.requested, 0);
+
+        let outcome = backfill_batch(&ndb, &mut relays, &backoff, &mut tried, &second_keys).await;
+        assert_eq!(outcome.requested, 1);
+        assert_eq!(relay.reqs().len(), 2);
+        assert_eq!(relay.connections(), 1, "one connection across batches");
     }
 
     #[test]
-    fn fetch_targets_adds_a_few_hints_to_configured() {
+    fn hint_relays_takes_a_few_unconfigured_hints() {
         let ndb = temp_ndb("backfill-targets");
         let txn = Transaction::new(&ndb).unwrap();
         let relay = |name: &str| RelayUrl::parse(&format!("wss://{name}.example.com")).unwrap();
-        let configured = vec![relay("a"), relay("b")];
-        assert_eq!(
-            fetch_targets(&configured, &UnknownIds::new()),
-            configured,
-            "no hints: configured only"
-        );
+        let configured = [relay("a"), relay("b")];
+        let configured: Vec<&RelayUrl> = configured.iter().collect();
+        assert!(hint_relays(&configured, &UnknownIds::new()).is_empty());
 
         let mut unknowns = UnknownIds::new();
         for (i, hint) in ["h5", "a", "h1", "h4", "h2", "h3", "h0"].iter().enumerate() {
             unknowns.add_note_if_missing(&ndb, &txn, &[i as u8; 32], [relay(hint)]);
         }
-        let mut expected = configured.clone();
-        expected.extend(["h0", "h1", "h2", "h3"].map(relay));
-        assert_eq!(fetch_targets(&configured, &unknowns), expected);
+        let expected = ["h0", "h1", "h2", "h3"].map(relay).to_vec();
+        assert_eq!(hint_relays(&configured, &unknowns), expected);
     }
 }

@@ -8,7 +8,7 @@ use crate::{
 };
 use ammonia::Builder as HtmlSanitizer;
 use http_body_util::Full;
-use hyper::{body::Bytes, header, Request, Response, StatusCode};
+use hyper::{body::Bytes, header, Response, StatusCode};
 use nostr::nips::nip19::Nip19Event;
 use nostr_sdk::prelude::{EventId, FromBech32, Nip19, PublicKey, RelayUrl, ToBech32};
 use nostrdb::NoteMetadataEntryVariant;
@@ -1900,7 +1900,6 @@ pub fn serve_profile_html(
     app: &Notecrumbs,
     nip: &Nip19,
     profile_rd: Option<&ProfileRenderData>,
-    _r: Request<hyper::body::Incoming>,
 ) -> Result<Response<Full<Bytes>>, Error> {
     let profile_key = match profile_rd {
         None | Some(ProfileRenderData::Missing(_)) => {
@@ -2414,10 +2413,7 @@ fn build_feed_item_html(
 
 /// Serves the home feed at `/`: the latest kind:1 notes notecrumbs has fetched,
 /// rendered as an x.com-style timeline inside the app shell.
-pub fn serve_home_feed(
-    app: &Notecrumbs,
-    _r: Request<hyper::body::Incoming>,
-) -> Result<Response<Full<Bytes>>, Error> {
+pub fn serve_home_feed(app: &Notecrumbs) -> Result<Response<Full<Bytes>>, Error> {
     let base_url = app.config.base_url.clone();
 
     let page_title = "Damus — Nostr home feed";
@@ -2512,7 +2508,6 @@ pub fn serve_note_html(
     app: &Notecrumbs,
     nip19: &Nip19,
     note_rd: &NoteAndProfileRenderData,
-    _r: Request<hyper::body::Incoming>,
 ) -> Result<Response<Full<Bytes>>, Error> {
     let mut data = Vec::new();
 

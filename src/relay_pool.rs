@@ -19,6 +19,9 @@ pub struct RelayStats {
     pub relays_added: u64,
     pub connect_successes: u64,
     pub connect_failures: u64,
+    /// One-shot `stream_events` queries issued. Personal mode serves only
+    /// what sync has stored, so a request must never move this.
+    pub stream_calls: u64,
 }
 
 /// Persistent relay pool responsible for maintaining long-lived connections.
@@ -155,6 +158,7 @@ impl RelayPool {
         relays: &[RelayUrl],
         timeout: Duration,
     ) -> Result<BoxedStream<RelayEvent>, Error> {
+        self.stats.lock().await.stream_calls += 1;
         if relays.is_empty() {
             Ok(self
                 .client

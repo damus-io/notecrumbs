@@ -93,6 +93,34 @@ pub struct Notecrumbs {
     inflight: Arc<DashMap<[u8; 32], watch::Receiver<bool>>>,
 }
 
+impl Notecrumbs {
+    /// Assemble the app around an open nostrdb and relay pool, loading the
+    /// embedded fonts and images.
+    pub fn new(
+        ndb: Ndb,
+        config: Arc<Config>,
+        keys: Keys,
+        relay_pool: Arc<RelayPool>,
+        timeout: Duration,
+        prometheus_handle: PrometheusHandle,
+    ) -> Self {
+        Notecrumbs {
+            ndb,
+            config,
+            _keys: keys,
+            relay_pool,
+            _timeout: timeout,
+            background: egui::ImageData::Color(Arc::new(get_gradient())),
+            font_data: egui::FontData::from_static(include_bytes!("../fonts/NotoSans-Regular.ttf")),
+            default_pfp: egui::ImageData::Color(Arc::new(get_default_pfp())),
+            prometheus_handle,
+            profile_refresh_state: Arc::new(DashMap::new()),
+            note_refresh_state: Arc::new(DashMap::new()),
+            inflight: Arc::new(DashMap::new()),
+        }
+    }
+}
+
 #[inline]
 pub fn floor_char_boundary(s: &str, index: usize) -> usize {
     if index >= s.len() {
@@ -435,11 +463,56 @@ async fn fetch_note_secondary_data(
     Ok(())
 }
 
+/// Gateway mode's request-time relay work: fill in a missing note/profile,
+/// then kick off secondary and profile-feed refreshes. Personal mode never
+/// calls this — only the sync engine talks to relays there.
+async fn fetch_on_request(
+    app: &Notecrumbs,
+    nip19: &Nip19,
+    render_data: &mut RenderData,
+) -> Result<(), Error> {
+    // Fetch missing note/profile data from relays (deduplicated across concurrent requests)
+    if !render_data.is_complete() {
+        fetch_if_missing(&app.ndb, &app.relay_pool, &app.inflight, render_data, nip19).await;
+    }
+
+    // Spawn debounced background fetch for secondary note data (unknowns, stats, replies)
+    if let RenderData::Note(note_rd) = render_data {
+        spawn_note_secondary_fetch(
+            &app.ndb,
+            &app.relay_pool,
+            &app.note_refresh_state,
+            nip19,
+            note_rd,
+        );
+    }
+
+    // Ensure profile feed data is available (debounced background refresh or blocking fetch)
+    if let RenderData::Profile(profile_opt) = render_data {
+        ensure_profile_feed(
+            &app.ndb,
+            &app.relay_pool,
+            &app.inflight,
+            &app.profile_refresh_state,
+            profile_opt,
+        )
+        .await?;
+    }
+
+    Ok(())
+}
+
 async fn serve(
     app: &Notecrumbs,
     r: Request<hyper::body::Incoming>,
 ) -> Result<Response<Full<Bytes>>, Error> {
-    if r.uri().path() == "/metrics" {
+    serve_path(app, r.uri().path()).await
+}
+
+/// Route one request by its path. Every route is a GET that only reads the
+/// path, so this is the whole server minus hyper, callable from tests.
+async fn serve_path(app: &Notecrumbs, path: &str) -> Result<Response<Full<Bytes>>, Error> {
+    if path == "/metrics" {
         let body = app.prometheus_handle.render();
         return Ok(Response::builder()
             .status(StatusCode::OK)
@@ -447,7 +520,7 @@ async fn serve(
             .body(Full::new(Bytes::from(body)))?);
     }
 
-    match r.uri().path() {
+    match path {
         "/damus.css" => {
             return Ok(Response::builder()
                 .status(StatusCode::OK)
@@ -476,7 +549,7 @@ async fn serve(
                 .body(Full::new(Bytes::from_static(DAMUS_LOGO_ICON)))?);
         }
         "/" => {
-            return html::serve_home_feed(app, r);
+            return html::serve_home_feed(app);
         }
         "/robots.txt" => {
             let body = sitemap::generate_robots_txt(&app.config.base_url);
@@ -504,8 +577,8 @@ async fn serve(
         _ => {}
     }
 
-    let is_png = r.uri().path().ends_with(".png");
-    let is_json = r.uri().path().ends_with(".json");
+    let is_png = path.ends_with(".png");
+    let is_json = path.ends_with(".json");
     let until = if is_png {
         4
     } else if is_json {
@@ -514,8 +587,7 @@ async fn serve(
         0
     };
 
-    let path_len = r.uri().path().len();
-    let nip19 = match Nip19::from_bech32(&r.uri().path()[1..path_len - until]) {
+    let nip19 = match Nip19::from_bech32(&path[1..path.len() - until]) {
         Ok(nip19) => nip19,
         Err(_) => {
             return Ok(Response::builder()
@@ -539,39 +611,15 @@ async fn serve(
         }
     };
 
-    // Fetch missing note/profile data from relays (deduplicated across concurrent requests)
-    if !render_data.is_complete() {
-        fetch_if_missing(
-            &app.ndb,
-            &app.relay_pool,
-            &app.inflight,
-            &mut render_data,
-            &nip19,
-        )
-        .await;
-    }
-
-    // Spawn debounced background fetch for secondary note data (unknowns, stats, replies)
-    if let RenderData::Note(note_rd) = &render_data {
-        spawn_note_secondary_fetch(
-            &app.ndb,
-            &app.relay_pool,
-            &app.note_refresh_state,
-            &nip19,
-            note_rd,
-        );
-    }
-
-    // Ensure profile feed data is available (debounced background refresh or blocking fetch)
-    if let RenderData::Profile(profile_opt) = &render_data {
-        ensure_profile_feed(
-            &app.ndb,
-            &app.relay_pool,
-            &app.inflight,
-            &app.profile_refresh_state,
-            profile_opt,
-        )
-        .await?;
+    if app.config.fetch_on_demand() {
+        fetch_on_request(app, &nip19, &mut render_data).await?;
+    } else if render_data.needs_note() {
+        // Personal mode serves only what sync stored; a note it doesn't have
+        // is simply not here.
+        return Ok(Response::builder()
+            .status(StatusCode::NOT_FOUND)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .body(Full::new(Bytes::from("Note not found\n")))?);
     }
 
     if is_png {
@@ -590,9 +638,9 @@ async fn serve(
         }
     } else {
         match render_data {
-            RenderData::Note(note_rd) => html::serve_note_html(app, &nip19, &note_rd, r),
+            RenderData::Note(note_rd) => html::serve_note_html(app, &nip19, &note_rd),
             RenderData::Profile(profile_rd) => {
-                html::serve_profile_html(app, &nip19, profile_rd.as_ref(), r)
+                html::serve_profile_html(app, &nip19, profile_rd.as_ref())
             }
         }
     }
@@ -676,24 +724,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     spawn_relay_pool_metrics_logger(relay_pool.clone());
     // Idle until something subscribes; costs nothing in gateway mode.
     relay_pool.spawn_ingest(ndb.clone());
-    let default_pfp = egui::ImageData::Color(Arc::new(get_default_pfp()));
-    let background = egui::ImageData::Color(Arc::new(get_gradient()));
-    let font_data = egui::FontData::from_static(include_bytes!("../fonts/NotoSans-Regular.ttf"));
-
-    let app = Notecrumbs {
-        ndb,
-        config,
-        _keys: keys,
-        relay_pool,
-        _timeout: timeout,
-        background,
-        font_data,
-        default_pfp,
-        prometheus_handle,
-        profile_refresh_state: Arc::new(DashMap::new()),
-        note_refresh_state: Arc::new(DashMap::new()),
-        inflight: Arc::new(DashMap::new()),
-    };
+    let app = Notecrumbs::new(ndb, config, keys, relay_pool, timeout, prometheus_handle);
 
     // We start a loop to continuously accept incoming connections
     loop {
@@ -1121,5 +1152,122 @@ mod tests {
         assert!(a);
         assert!(b);
         assert_eq!(work_count.load(Ordering::SeqCst), 2);
+    }
+
+    // ---- personal mode never fetches on request ----
+
+    use crate::config::{IndexedUser, Mode};
+    use nostr::nips::nip19::Nip19Event;
+
+    /// A `Notecrumbs` over an empty temp nostrdb and a relay pool with no
+    /// relays, so nothing a test does can reach the network.
+    async fn test_app(mode: Mode, prefix: &str) -> Notecrumbs {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time went backwards")
+            .as_nanos();
+        let db_dir = std::path::PathBuf::from("target/test-dbs").join(format!("{prefix}-{nanos}"));
+        std::fs::create_dir_all(&db_dir).expect("create test db dir");
+        let ndb = Ndb::new(&db_dir.to_string_lossy(), &NdbConfig::new()).expect("open ndb");
+
+        let owner = Keys::generate();
+        let users = match mode {
+            Mode::Personal => vec![IndexedUser {
+                name: None,
+                pubkey: owner.public_key().to_bytes(),
+            }],
+            Mode::Gateway => vec![],
+        };
+        let config = Arc::new(Config {
+            mode,
+            base_url: "https://example.com".to_string(),
+            bind: "127.0.0.1:0".parse().unwrap(),
+            db_dir,
+            relays: vec!["wss://relay.invalid".to_string()],
+            users,
+        });
+
+        let keys = Keys::generate();
+        let relay_pool = Arc::new(RelayPool::new(keys.clone(), &[]).await.expect("relay pool"));
+        let prometheus_handle = metrics_exporter_prometheus::PrometheusBuilder::new()
+            .build_recorder()
+            .handle();
+        Notecrumbs::new(
+            ndb,
+            config,
+            keys,
+            relay_pool,
+            Duration::from_millis(500),
+            prometheus_handle,
+        )
+    }
+
+    async fn stream_calls(app: &Notecrumbs) -> u64 {
+        app.relay_pool.relay_stats().await.0.stream_calls
+    }
+
+    fn unknown_nevent() -> String {
+        let id = EventId::from_slice(&[7u8; 32]).unwrap();
+        Nip19Event::new(id).to_bech32().unwrap()
+    }
+
+    #[tokio::test]
+    async fn personal_unknown_note_is_404_without_touching_relays() {
+        let app = test_app(Mode::Personal, "personal-404").await;
+        for suffix in ["", ".png", ".json"] {
+            let path = format!("/{}{suffix}", unknown_nevent());
+            let resp = serve_path(&app, &path).await.expect("response");
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+        assert_eq!(stream_calls(&app).await, 0);
+    }
+
+    #[tokio::test]
+    async fn personal_unknown_profile_is_404_without_touching_relays() {
+        let app = test_app(Mode::Personal, "personal-profile-404").await;
+        let npub = Keys::generate().public_key().to_bech32().unwrap();
+        let resp = serve_path(&app, &format!("/{npub}"))
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(stream_calls(&app).await, 0);
+    }
+
+    #[tokio::test]
+    async fn personal_renders_stored_note_with_missing_author_profile() {
+        let app = test_app(Mode::Personal, "personal-partial").await;
+        let event = EventBuilder::text_note("already synced, author profile is not")
+            .sign_with_keys(&Keys::generate())
+            .expect("sign note");
+        let id = event.id.to_bytes();
+        let sub = app
+            .ndb
+            .subscribe(&[Filter::new().ids([&id]).build()])
+            .expect("ndb subscribe");
+        app.ndb
+            .process_event(&event.as_json())
+            .expect("ingest note");
+        tokio::time::timeout(Duration::from_secs(5), app.ndb.wait_for_notes(sub, 1))
+            .await
+            .expect("note ingested before timeout")
+            .expect("wait_for_notes");
+
+        let nevent = Nip19Event::new(event.id).to_bech32().unwrap();
+        let resp = serve_path(&app, &format!("/{nevent}"))
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(stream_calls(&app).await, 0);
+    }
+
+    #[tokio::test]
+    async fn gateway_unknown_note_still_fetches_on_request() {
+        let app = test_app(Mode::Gateway, "gateway-fetch").await;
+        let path = format!("/{}", unknown_nevent());
+        // With no relays the fetch finds nothing; what matters is that it ran.
+        let _ = tokio::time::timeout(Duration::from_secs(10), serve_path(&app, &path))
+            .await
+            .expect("gateway request finished");
+        assert!(stream_calls(&app).await > 0);
     }
 }

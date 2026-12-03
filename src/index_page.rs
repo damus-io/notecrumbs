@@ -43,14 +43,9 @@ pub fn index_page<'a>(
     before: Option<u64>,
 ) -> IndexPage<'a> {
     let mut posts: Vec<Note<'a>> = Vec::new();
-    // ndb's `until` is inclusive; `before` is not.
-    let mut until = match before {
-        Some(before) => match before.checked_sub(1) {
-            Some(until) => Some(until),
-            None => return IndexPage { posts, older: None },
-        },
-        None => None,
-    };
+    // ndb's `until` is exclusive (its matcher keeps `created_at < until`),
+    // the same as `before`.
+    let mut until = before;
 
     loop {
         let mut filter = Filter::new()
@@ -68,15 +63,15 @@ pub fn index_page<'a>(
         let batch_was_full = batch.len() >= BATCH_SIZE;
         let next_until = if batch_was_full {
             // The limit may have cut the oldest second short. Leave that
-            // second to the next batch, which starts from it, unless the
-            // whole batch is one second (then move past it).
+            // second to the next batch, whose exclusive `until` is just past
+            // it, unless the whole batch is one second (then move past it).
             let oldest = batch.last().map(|r| r.note.created_at()).unwrap_or(0);
             let newest = batch.first().map(|r| r.note.created_at()).unwrap_or(0);
             if newest != oldest {
                 batch.retain(|r| r.note.created_at() != oldest);
-                Some(oldest)
+                Some(oldest + 1)
             } else {
-                oldest.checked_sub(1)
+                Some(oldest)
             }
         } else {
             None
@@ -263,6 +258,64 @@ mod tests {
         assert_eq!(second.older, None);
 
         assert!(index_page(&ndb, &txn, &pk, Some(0)).posts.is_empty());
+    }
+
+    /// Every listable post, walking the pages through `older`.
+    fn all_pages(ndb: &Ndb, txn: &Transaction, pk: &[u8; 32]) -> Vec<String> {
+        let mut all = Vec::new();
+        let mut before = None;
+        loop {
+            let page = index_page(ndb, txn, pk, before);
+            all.extend(contents(&page));
+            match page.older {
+                Some(older) => before = Some(older),
+                None => return all,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn before_keeps_the_second_just_below_it() {
+        let ndb = temp_ndb("index-page-before-edge");
+        // One post per second: page two starts one second below page
+        // one's last post.
+        let events: Vec<Note<'static>> = (0..22u64)
+            .map(|i| build(1, &format!("n{i}"), T + i, &[]))
+            .collect();
+        let pk = ingest(&ndb, &events).await;
+
+        let txn = Transaction::new(&ndb).unwrap();
+        let first = index_page(&ndb, &txn, &pk, None);
+        assert_eq!(first.posts.len(), 20);
+        assert_eq!(first.older, Some(T + 2));
+        let second = index_page(&ndb, &txn, &pk, first.older);
+        assert_eq!(contents(&second), ["n1", "n0"]);
+    }
+
+    #[tokio::test]
+    async fn batches_lose_no_posts() {
+        let ndb = temp_ndb("index-page-batches");
+        // More than a batch, with replies mixed in so pages straddle batch
+        // boundaries.
+        let events: Vec<Note<'static>> = (0..(BATCH_SIZE as u64 + 30))
+            .map(|i| match i % 7 {
+                0 => build(1, &format!("r{i}"), T + i, &[&["e", PARENT_ID]]),
+                _ => build(1, &format!("n{i}"), T + i, &[]),
+            })
+            .collect();
+        // One at a time: `ingest` times out waiting on a large mixed batch.
+        let mut pk = [0u8; 32];
+        for event in events.chunks(1) {
+            pk = ingest(&ndb, event).await;
+        }
+
+        let txn = Transaction::new(&ndb).unwrap();
+        let expected: Vec<String> = (0..(BATCH_SIZE as u64 + 30))
+            .rev()
+            .filter(|i| i % 7 != 0)
+            .map(|i| format!("n{i}"))
+            .collect();
+        assert_eq!(all_pages(&ndb, &txn, &pk), expected);
     }
 
     #[test]

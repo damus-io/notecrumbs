@@ -1938,7 +1938,7 @@ pub fn serve_profile_html(
         .map(str::trim)
         .filter(|about| !about.is_empty())
         .unwrap_or("");
-    let base_url = get_base_url();
+    let base_url = app.config.base_url.clone();
 
     let display_name_html = html_escape::encode_text(display_name_raw).into_owned();
     let username_html = html_escape::encode_text(username_raw).into_owned();
@@ -2145,7 +2145,7 @@ pub fn serve_profile_html(
         )
     };
 
-    let base_url = get_base_url();
+    let base_url = app.config.base_url.clone();
     let bech32 = nip.to_bech32().unwrap_or_default();
     let canonical_url = format!("{base_url}/{bech32}");
 
@@ -2418,7 +2418,7 @@ pub fn serve_home_feed(
     app: &Notecrumbs,
     _r: Request<hyper::body::Incoming>,
 ) -> Result<Response<Full<Bytes>>, Error> {
-    let base_url = get_base_url();
+    let base_url = app.config.base_url.clone();
 
     let page_title = "Damus — Nostr home feed";
     let description = "The latest notes flowing through Nostr, rendered by notecrumbs.";
@@ -2508,10 +2508,6 @@ pub fn serve_home_feed(
         .body(Full::new(Bytes::from(page)))?)
 }
 
-fn get_base_url() -> String {
-    std::env::var("NOTECRUMBS_BASE_URL").unwrap_or_else(|_| "https://damus.io".to_string())
-}
-
 pub fn serve_note_html(
     app: &Notecrumbs,
     nip19: &Nip19,
@@ -2564,7 +2560,7 @@ pub fn serve_note_html(
                 .map_err(|e| Error::Generic(format!("failed to encode nip19: {}", e)))?
         }
     };
-    let base_url = get_base_url();
+    let base_url = app.config.base_url.clone();
     let canonical_url = format!("{}/{}", base_url, note_bech32);
     let fallback_image_url = format!("{}/{}.png", base_url, note_bech32);
 

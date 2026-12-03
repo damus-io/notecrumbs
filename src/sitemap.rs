@@ -6,7 +6,6 @@
 use nostr_sdk::ToBech32;
 use nostrdb::{Filter, Ndb, Transaction};
 use std::fmt::Write;
-use std::sync::OnceLock;
 use std::time::Instant;
 
 /// Maximum URLs per sitemap (XML sitemap standard limit is 50,000)
@@ -17,27 +16,6 @@ const NOTES_LOOKBACK_DAYS: u64 = 90;
 
 /// Lookback period for articles (365 days) - longer for evergreen content
 const ARTICLES_LOOKBACK_DAYS: u64 = 365;
-
-/// Cached base URL (computed once at first access)
-static BASE_URL: OnceLock<String> = OnceLock::new();
-
-/// Get the base URL from environment or default
-/// Logs a warning once if not explicitly configured
-fn get_base_url() -> &'static str {
-    BASE_URL.get_or_init(|| {
-        let url = match std::env::var("NOTECRUMBS_BASE_URL") {
-            Ok(url) => url,
-            Err(_) => {
-                tracing::warn!(
-                    "NOTECRUMBS_BASE_URL not set, defaulting to https://damus.io - \
-                     sitemap/robots.txt may point to wrong domain"
-                );
-                "https://damus.io".to_string()
-            }
-        };
-        normalize_base_url(&url)
-    })
-}
 
 fn normalize_base_url(url: &str) -> String {
     url.trim_end_matches('/').to_string()
@@ -126,9 +104,10 @@ struct SitemapEntry {
 }
 
 /// Generate sitemap XML from cached events in nostrdb
-pub fn generate_sitemap(ndb: &Ndb) -> Result<String, nostrdb::Error> {
+pub fn generate_sitemap(ndb: &Ndb, base_url: &str) -> Result<String, nostrdb::Error> {
     let start = Instant::now();
-    let base_url = get_base_url();
+    let base_url = normalize_base_url(base_url);
+    let base_url = base_url.as_str();
     let txn = Transaction::new(ndb)?;
 
     let mut entries: Vec<SitemapEntry> = Vec::new();
@@ -285,8 +264,8 @@ pub fn generate_sitemap(ndb: &Ndb) -> Result<String, nostrdb::Error> {
 }
 
 /// Generate robots.txt content
-pub fn generate_robots_txt() -> String {
-    let base_url = get_base_url();
+pub fn generate_robots_txt(base_url: &str) -> String {
+    let base_url = normalize_base_url(base_url);
     format!(
         "User-agent: *\n\
          Allow: /\n\
@@ -359,10 +338,10 @@ mod tests {
 
     #[test]
     fn test_robots_txt_format() {
-        let robots = generate_robots_txt();
+        let robots = generate_robots_txt("https://example.com/");
         assert!(robots.contains("User-agent: *"));
         assert!(robots.contains("Allow: /"));
         assert!(robots.contains("Disallow: /metrics"));
-        assert!(robots.contains("Sitemap:"));
+        assert!(robots.contains("Sitemap: https://example.com/sitemap.xml\n"));
     }
 }

@@ -1,4 +1,3 @@
-use std::net::SocketAddr;
 use std::time::Instant;
 
 use dashmap::DashMap;
@@ -22,10 +21,11 @@ use crate::{
     render::{ProfileRenderData, RenderData},
 };
 use nostr_sdk::prelude::*;
-use nostrdb::{Config, Filter, Ndb, NoteKey, Transaction};
+use nostrdb::{Config as NdbConfig, Filter, Ndb, NoteKey, Transaction};
 use std::time::Duration;
 
 mod abbrev;
+mod config;
 mod error;
 mod fonts;
 mod gradient;
@@ -37,6 +37,7 @@ mod render;
 mod sitemap;
 mod unknowns;
 
+use config::Config;
 use relay_pool::RelayPool;
 
 const FRONTEND_CSS: &str = include_str!("../assets/damus.css");
@@ -67,6 +68,7 @@ enum RefreshState {
 #[derive(Clone)]
 pub struct Notecrumbs {
     pub ndb: Ndb,
+    pub config: Arc<Config>,
     _keys: Keys,
     relay_pool: Arc<RelayPool>,
     font_data: egui::FontData,
@@ -476,14 +478,14 @@ async fn serve(
             return html::serve_home_feed(app, r);
         }
         "/robots.txt" => {
-            let body = sitemap::generate_robots_txt();
+            let body = sitemap::generate_robots_txt(&app.config.base_url);
             return Ok(Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
                 .header(header::CACHE_CONTROL, "public, max-age=86400")
                 .body(Full::new(Bytes::from(body)))?);
         }
-        "/sitemap.xml" => match sitemap::generate_sitemap(&app.ndb) {
+        "/sitemap.xml" => match sitemap::generate_sitemap(&app.ndb, &app.config.base_url) {
             Ok(xml) => {
                 return Ok(Response::builder()
                     .status(StatusCode::OK)
@@ -645,26 +647,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     tracing_subscriber::fmt::init();
 
-    let addr = SocketAddr::from(([0, 0, 0, 0], 3000));
+    let config = match Config::from_env() {
+        Ok(config) => Arc::new(config),
+        Err(e) => {
+            eprintln!("notecrumbs: {e}");
+            std::process::exit(2);
+        }
+    };
+    info!(mode = ?config.mode, users = config.users.len(), "starting");
 
-    // We create a TcpListener and bind it to 127.0.0.1:3000
-    let listener = TcpListener::bind(addr).await?;
-    info!("Listening on 0.0.0.0:3000");
+    let listener = TcpListener::bind(config.bind).await?;
+    info!("Listening on {}", config.bind);
 
-    let cfg = Config::new();
-    let ndb = Ndb::new(".", &cfg).expect("ndb failed to open");
+    let db_dir = config
+        .db_dir
+        .to_str()
+        .ok_or("--db-dir must be valid UTF-8")?;
+    std::fs::create_dir_all(db_dir)?;
+    let ndb = Ndb::new(db_dir, &NdbConfig::new()).expect("ndb failed to open");
     let keys = Keys::generate();
     let timeout = get_env_timeout();
     let prometheus_handle = metrics_exporter_prometheus::PrometheusBuilder::new()
         .install_recorder()
         .expect("install prometheus recorder");
-    let relay_pool = Arc::new(
-        RelayPool::new(
-            keys.clone(),
-            &["wss://relay.damus.io", "wss://nostr.wine", "wss://nos.lol"],
-        )
-        .await?,
-    );
+    let relays: Vec<&str> = config.relays.iter().map(String::as_str).collect();
+    let relay_pool = Arc::new(RelayPool::new(keys.clone(), &relays).await?);
     spawn_relay_pool_metrics_logger(relay_pool.clone());
     let default_pfp = egui::ImageData::Color(Arc::new(get_default_pfp()));
     let background = egui::ImageData::Color(Arc::new(get_gradient()));
@@ -672,6 +679,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
     let app = Notecrumbs {
         ndb,
+        config,
         _keys: keys,
         relay_pool,
         _timeout: timeout,

@@ -204,6 +204,15 @@ impl Config {
         self.users.iter().find(|u| &u.pubkey == pk)
     }
 
+    /// The URL of `user`'s index page: `{base}/` for the prefix-less
+    /// personal-mode owner, `{base}/{name}` for a gateway user.
+    pub fn index_url(&self, user: &IndexedUser) -> String {
+        match &user.name {
+            Some(name) => format!("{}/{name}", self.base_url),
+            None => format!("{}/", self.base_url),
+        }
+    }
+
     /// The personal-mode owner; `None` in gateway mode.
     pub fn owner(&self) -> Option<&IndexedUser> {
         match self.mode {

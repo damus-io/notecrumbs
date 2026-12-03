@@ -1141,6 +1141,37 @@ a:hover {
   color: var(--damus-muted);
 }
 
+/* Index pages: article rows and the "Older posts" link */
+.damus-index-article-title {
+  font-family: "PoetsenOne", var(--damus-font);
+  font-size: 1.35rem;
+  margin: 4px 0 6px;
+}
+
+.damus-index-article-title a {
+  color: #ffffff;
+}
+
+.damus-index-article .damus-article-summary {
+  font-size: 0.98rem;
+  margin-bottom: 8px;
+}
+
+.damus-index-article .damus-article-hero {
+  border-radius: 16px;
+  box-shadow: none;
+}
+
+.damus-index-pager {
+  padding: 20px 16px;
+  text-align: center;
+}
+
+.damus-index-pager a {
+  font-weight: 600;
+  color: var(--damus-accent);
+}
+
 /* Profile header card sits flush at the top of the feed column */
 .damus-shell-center > .damus-profile-card {
   border-radius: 0;

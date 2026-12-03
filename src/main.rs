@@ -32,6 +32,7 @@ mod error;
 mod fonts;
 mod gradient;
 mod html;
+mod index_page;
 mod index_sync;
 mod nip19;
 mod permalink;
@@ -512,12 +513,23 @@ async fn serve(
     app: &Notecrumbs,
     r: Request<hyper::body::Incoming>,
 ) -> Result<Response<Full<Bytes>>, Error> {
-    serve_path(app, r.uri().path()).await
+    let target = r
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or_else(|| r.uri().path());
+    serve_path(app, target).await
 }
 
-/// Route one request by its path. Every route is a GET that only reads the
-/// path, so this is the whole server minus hyper, callable from tests.
-async fn serve_path(app: &Notecrumbs, path: &str) -> Result<Response<Full<Bytes>>, Error> {
+/// Route one request by its path and optional `?query`. Every route is a GET
+/// that only reads the target, so this is the whole server minus hyper,
+/// callable from tests.
+async fn serve_path(app: &Notecrumbs, target: &str) -> Result<Response<Full<Bytes>>, Error> {
+    let (path, query) = match target.split_once('?') {
+        Some((path, query)) => (path, Some(query)),
+        None => (target, None),
+    };
+
     if path == "/metrics" {
         let body = app.prometheus_handle.render();
         return Ok(Response::builder()
@@ -555,7 +567,12 @@ async fn serve_path(app: &Notecrumbs, path: &str) -> Result<Response<Full<Bytes>
                 .body(Full::new(Bytes::from_static(DAMUS_LOGO_ICON)))?);
         }
         "/" => {
-            return html::serve_home_feed(app);
+            // Personal mode: `/` is the owner's index. Gateway keeps the
+            // global home feed.
+            return match app.config.owner() {
+                Some(owner) => html::serve_index_html(app, owner, index_page::parse_before(query)),
+                None => html::serve_home_feed(app),
+            };
         }
         "/robots.txt" => {
             let body = sitemap::generate_robots_txt(&app.config.base_url);
@@ -581,6 +598,10 @@ async fn serve_path(app: &Notecrumbs, path: &str) -> Result<Response<Full<Bytes>
             }
         },
         _ => {}
+    }
+
+    if let Some(response) = serve_user_index(app, path, query)? {
+        return Ok(response);
     }
 
     if let Some(response) = serve_permalink(app, path).await? {
@@ -638,6 +659,54 @@ async fn serve_path(app: &Notecrumbs, path: &str) -> Result<Response<Full<Bytes>
     }
 
     respond(app, &nip19, render_data, is_png, is_json)
+}
+
+/// Serve `/{username}` as that gateway user's index page. `Ok(None)` when
+/// `path` isn't a single segment naming an indexed user, so the caller falls
+/// through. `.png` serves the profile image; `.json` has no index form.
+fn serve_user_index(
+    app: &Notecrumbs,
+    path: &str,
+    query: Option<&str>,
+) -> Result<Option<Response<Full<Bytes>>>, Error> {
+    let Some(segment) = path.strip_prefix('/').filter(|s| !s.contains('/')) else {
+        return Ok(None);
+    };
+    let (name, png, json) = if let Some(name) = segment.strip_suffix(".png") {
+        (name, true, false)
+    } else if let Some(name) = segment.strip_suffix(".json") {
+        (name, false, true)
+    } else {
+        (segment, false, false)
+    };
+    if name.is_empty() {
+        return Ok(None);
+    }
+    let Some(user) = app.config.user_by_prefix(Some(name)) else {
+        return Ok(None);
+    };
+
+    if json {
+        return note_not_found().map(Some);
+    }
+    if png {
+        let profile_rd = {
+            let txn = Transaction::new(&app.ndb)?;
+            match app.ndb.get_profilekey_by_pubkey(&txn, &user.pubkey) {
+                Ok(key) => ProfileRenderData::Profile(key),
+                Err(_) => ProfileRenderData::Missing(user.pubkey),
+            }
+        };
+        let render_data = RenderData::Profile(Some(profile_rd));
+        let data = render::render_note(app, &render_data);
+        return Ok(Some(
+            Response::builder()
+                .header(header::CONTENT_TYPE, "image/png")
+                .status(StatusCode::OK)
+                .body(Full::new(Bytes::from(data)))?,
+        ));
+    }
+    html::serve_index_html(app, user, index_page::parse_before(query)).map(Some)
 }
 
 /// Serve `path` as an indexed user's permalink. `Ok(None)` when it isn't one
@@ -1644,5 +1713,152 @@ mod tests {
             }
             other => panic!("expected naddr, got {other:?}"),
         }
+    }
+
+    // ---- index pages ----
+
+    /// The owner's posts for the index tests: three top-level notes, two
+    /// replies and one article, one hour apart (article newest).
+    async fn ingest_index_posts(app: &Notecrumbs, author: &Keys) {
+        let parent = EventId::from_slice(&[1u8; 32]).unwrap();
+        let mut events = Vec::new();
+        for (i, content) in ["top one", "top two", "top three"].iter().enumerate() {
+            events.push(sign_note(
+                author,
+                content,
+                NOON_JAN_1_2024 + 3600 * i as u64,
+            ));
+        }
+        for (i, content) in ["reply one", "reply two"].iter().enumerate() {
+            events.push(
+                EventBuilder::text_note(*content)
+                    .tag(Tag::parse(["e", &parent.to_hex(), "", "root"]).unwrap())
+                    .custom_created_at(Timestamp::from(NOON_JAN_1_2024 + 3600 * (3 + i as u64)))
+                    .sign_with_keys(author)
+                    .expect("sign reply"),
+            );
+        }
+        events.push(
+            EventBuilder::long_form_text_note("article body")
+                .tag(Tag::identifier("my-post"))
+                .tag(Tag::parse(["title", "My <Post>"]).unwrap())
+                .tag(Tag::parse(["summary", "what it says"]).unwrap())
+                .custom_created_at(Timestamp::from(NOON_JAN_1_2024 + 3600 * 5))
+                .sign_with_keys(author)
+                .expect("sign article"),
+        );
+        for event in &events {
+            ingest(app, event).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn personal_root_is_the_owner_index() {
+        let (app, owner) = personal_app_with_owner("personal-index").await;
+        ingest_index_posts(&app, &owner).await;
+
+        let resp = serve_path(&app, "/").await.expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_string(resp).await;
+        assert!(body.contains(r#"<link rel="canonical" href="https://example.com/" />"#));
+        assert!(!body.contains("reply one") && !body.contains("reply two"));
+        assert!(!body.contains("Older posts"));
+        // Escaped article title, then notes newest first.
+        let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("{needle}"));
+        assert!(body.contains("My &lt;Post&gt;"));
+        assert!(at("My &lt;Post&gt;") < at("top three"));
+        assert!(at("top three") < at("top two"));
+        assert!(at("top two") < at("top one"));
+        // Notes link to their permalinks.
+        assert!(body.contains("https://example.com/2024/01/01/top-one-"));
+
+        // `before` drops everything at or after it; junk is ignored.
+        let before = NOON_JAN_1_2024 + 3600;
+        let resp = serve_path(&app, &format!("/?before={before}"))
+            .await
+            .expect("response");
+        let body = body_string(resp).await;
+        assert!(body.contains("top one") && !body.contains("top two"));
+        assert!(!body.contains("My &lt;Post&gt;"));
+        assert!(body.contains(&format!(
+            r#"<link rel="canonical" href="https://example.com/?before={before}" />"#
+        )));
+        let resp = serve_path(&app, "/?before=junk").await.expect("response");
+        assert!(body_string(resp).await.contains("top two"));
+        assert_eq!(stream_calls(&app).await, 0);
+    }
+
+    #[tokio::test]
+    async fn gateway_username_is_the_user_index() {
+        let jb55 = Keys::generate();
+        let users = vec![IndexedUser {
+            name: Some("jb55".to_string()),
+            pubkey: jb55.public_key().to_bytes(),
+        }];
+        let app = test_app_with_users(Mode::Gateway, "gateway-index", users).await;
+        ingest_index_posts(&app, &jb55).await;
+
+        let resp = serve_path(&app, "/jb55").await.expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_string(resp).await;
+        assert!(body.contains(r#"<link rel="canonical" href="https://example.com/jb55" />"#));
+        assert!(body.contains("https://example.com/jb55/2024/01/01/top-one-"));
+        assert!(!body.contains("reply one"));
+
+        // The gateway `/` is still the global feed.
+        let resp = serve_path(&app, "/").await.expect("response");
+        assert!(!body_string(resp)
+            .await
+            .contains(r#"<link rel="canonical" href="https://example.com/jb55" />"#));
+
+        let resp = serve_path(&app, "/jb55.png").await.expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::CONTENT_TYPE], "image/png");
+        let resp = serve_path(&app, "/jb55.json").await.expect("response");
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // Names not in the users file are not index routes.
+        let resp = serve_path(&app, "/bob").await.expect("response");
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn indexed_profile_canonical_is_the_index() {
+        let jb55 = Keys::generate();
+        let users = vec![IndexedUser {
+            name: Some("jb55".to_string()),
+            pubkey: jb55.public_key().to_bytes(),
+        }];
+        let app = test_app_with_users(Mode::Personal, "profile-canonical", users).await;
+        let other = Keys::generate();
+        for keys in [&jb55, &other] {
+            let metadata = EventBuilder::metadata(&Metadata::new().name("someone"))
+                .sign_with_keys(keys)
+                .expect("sign metadata");
+            ingest(&app, &metadata).await;
+        }
+
+        let profile_html = |keys: &Keys| {
+            let pk = keys.public_key();
+            let key = {
+                let txn = Transaction::new(&app.ndb).unwrap();
+                app.ndb
+                    .get_profilekey_by_pubkey(&txn, &pk.to_bytes())
+                    .unwrap()
+            };
+            html::serve_profile_html(
+                &app,
+                &Nip19::Pubkey(pk),
+                Some(&ProfileRenderData::Profile(key)),
+            )
+            .expect("profile html")
+        };
+        let jb55_body = body_string(profile_html(&jb55)).await;
+        assert!(jb55_body.contains(r#"<link rel="canonical" href="https://example.com/jb55" />"#));
+        let other_npub = other.public_key().to_bech32().unwrap();
+        let other_body = body_string(profile_html(&other)).await;
+        assert!(other_body.contains(&format!(
+            r#"<link rel="canonical" href="https://example.com/{other_npub}" />"#
+        )));
     }
 }

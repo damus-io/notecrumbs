@@ -1,7 +1,8 @@
 use crate::Error;
 use crate::{
     abbrev::{abbrev_str, abbreviate},
-    permalink,
+    config::IndexedUser,
+    index_page, permalink,
     render::{
         NoteAndProfileRenderData, ProfileRenderData, HOME_FEED_LIMIT, PROFILE_FEED_RECENT_LIMIT,
     },
@@ -1908,125 +1909,100 @@ fn profile_not_found() -> Result<http::Response<http_body_util::Full<bytes::Byte
         .body(Full::new(Bytes::from(data)))
 }
 
-pub fn serve_profile_html(
-    app: &Notecrumbs,
-    nip: &Nip19,
-    profile_rd: Option<&ProfileRenderData>,
-) -> Result<Response<Full<Bytes>>, Error> {
-    let profile_key = match profile_rd {
-        None | Some(ProfileRenderData::Missing(_)) => {
-            return Ok(profile_not_found()?);
+/// The text fields of a kind-0 profile, trimmed, with the fallbacks every
+/// profile header uses when a field is missing or blank.
+struct ProfileText<'a> {
+    display_name: &'a str,
+    username: &'a str,
+    about: &'a str,
+    picture: Option<&'a str>,
+}
+
+impl<'a> ProfileText<'a> {
+    fn new(profile: Option<NdbProfile<'a>>) -> Self {
+        let nonblank = |s: Option<&'a str>| s.map(str::trim).filter(|s| !s.is_empty());
+        let username = nonblank(profile.and_then(|p| p.name())).unwrap_or("nostrich");
+        ProfileText {
+            display_name: nonblank(profile.and_then(|p| p.display_name())).unwrap_or(username),
+            username,
+            about: nonblank(profile.and_then(|p| p.about())).unwrap_or(""),
+            picture: nonblank(profile.and_then(|p| p.picture())),
         }
+    }
+}
 
-        Some(ProfileRenderData::Profile(profile_key)) => *profile_key,
-    };
-
-    let txn = Transaction::new(&app.ndb)?;
-
-    let profile_rec = match app.ndb.get_profile_by_key(&txn, profile_key) {
-        Ok(profile_rec) => profile_rec,
-        Err(_) => {
-            return Ok(profile_not_found()?);
-        }
-    };
-
-    let profile_record = profile_rec.record();
-    let profile_data = profile_record.profile();
-
-    let name_fallback = "nostrich";
-    let username_raw = profile_data
-        .and_then(|profile| profile.name())
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .unwrap_or(name_fallback);
-    let display_name_raw = profile_data
-        .and_then(|profile| profile.display_name())
-        .map(str::trim)
-        .filter(|display| !display.is_empty())
-        .unwrap_or(username_raw);
-    let about_raw = profile_data
-        .and_then(|profile| profile.about())
-        .map(str::trim)
-        .filter(|about| !about.is_empty())
-        .unwrap_or("");
-    let base_url = app.config.base_url.clone();
-
-    let display_name_html = html_escape::encode_text(display_name_raw).into_owned();
-    let username_html = html_escape::encode_text(username_raw).into_owned();
-
-    let pfp_url_raw = profile_data
-        .and_then(|profile| profile.picture())
-        .map(str::trim)
-        .filter(|url| !url.is_empty())
-        .unwrap_or("https://damus.io/img/no-profile.svg");
-    let pfp_attr = html_escape::encode_double_quoted_attribute(pfp_url_raw).into_owned();
-
+/// The relay entries of `pubkey`'s newest kind-10002 in nostrdb.
+fn stored_relay_entries(ndb: &Ndb, txn: &Transaction, pubkey: &[u8; 32]) -> Vec<RelayEntry> {
     let mut relay_entries = Vec::new();
-    let profile_note_key = NoteKey::new(profile_record.note_key());
-
-    let Ok(profile_note) = app.ndb.get_note_by_key(&txn, profile_note_key) else {
-        let mut data = Vec::new();
-        let _ = write!(data, "Profile not found :(");
-        return Ok(Response::builder()
-            .header(header::CONTENT_TYPE, "text/html")
-            .status(StatusCode::NOT_FOUND)
-            .body(Full::new(Bytes::from(data)))?);
-    };
-
-    /* relays */
-    if let Ok(results) = app.ndb.query(
-        &txn,
+    let Ok(results) = ndb.query(
+        txn,
         &[Filter::new()
-            .authors([profile_note.pubkey()])
+            .authors([pubkey])
             .kinds([10002])
             .limit(10)
             .build()],
         10,
-    ) {
-        let mut latest_event = None;
-        let mut latest_created_at = 0u64;
-
-        for result in &results {
-            let created_at = result.note.created_at();
-            if created_at >= latest_created_at {
-                latest_created_at = created_at;
-                latest_event = Some(&result.note);
-            }
+    ) else {
+        return relay_entries;
+    };
+    let Some(relay_note) = results
+        .iter()
+        .map(|r| &r.note)
+        .max_by_key(|n| n.created_at())
+    else {
+        return relay_entries;
+    };
+    for tag in relay_note.tags() {
+        let mut iter = tag.into_iter();
+        let Some(tag_kind) = iter.next().and_then(|item| item.variant().str()) else {
+            continue;
+        };
+        if tag_kind != "r" {
+            continue;
         }
-
-        if let Some(relay_note) = latest_event {
-            for tag in relay_note.tags() {
-                let mut iter = tag.into_iter();
-                let Some(tag_kind) = iter.next().and_then(|item| item.variant().str()) else {
-                    continue;
-                };
-                if tag_kind != "r" {
-                    continue;
-                }
-
-                let Some(url) = iter.next().and_then(|item| item.variant().str()) else {
-                    continue;
-                };
-                let marker = iter.next().and_then(|item| item.variant().str());
-                merge_relay_entry(&mut relay_entries, url, marker);
-            }
-        }
+        let Some(url) = iter.next().and_then(|item| item.variant().str()) else {
+            continue;
+        };
+        let marker = iter.next().and_then(|item| item.variant().str());
+        merge_relay_entry(&mut relay_entries, url, marker);
     }
+    relay_entries
+}
+
+/// The profile header card shared by profile and index pages: picture,
+/// names, about, npub/nip05/website/lud16 rows and the relay list.
+fn build_profile_card_html(
+    ndb: &Ndb,
+    txn: &Transaction,
+    profile: Option<NdbProfile<'_>>,
+    pubkey: &[u8; 32],
+) -> String {
+    let text = ProfileText::new(profile);
+    let display_name_html = html_escape::encode_text(text.display_name).into_owned();
+    let username_html = html_escape::encode_text(text.username).into_owned();
+    let pfp_attr = html_escape::encode_double_quoted_attribute(
+        text.picture
+            .unwrap_or("https://damus.io/img/no-profile.svg"),
+    )
+    .into_owned();
 
     let mut meta_rows = String::new();
 
-    let profile_bech32 = nip.to_bech32().unwrap_or_default();
-    let npub_href = format!("nostr:{profile_bech32}");
+    let npub = PublicKey::from_slice(pubkey)
+        .ok()
+        .and_then(|pk| pk.to_bech32().ok())
+        .unwrap_or_default();
+    let npub_href = format!("nostr:{npub}");
     let npub_href_attr = html_escape::encode_double_quoted_attribute(&npub_href).into_owned();
     let _ = write!(
         meta_rows,
         r#"<div class="damus-profile-meta-row damus-profile-meta-row--npub"><span class="damus-meta-icon" aria-hidden="true">{icon}</span><a href="{href}">{value}</a><span class="damus-sr-only">npub</span></div>"#,
         icon = ICON_KEY_CIRCLE,
         href = npub_href_attr,
-        value = profile_bech32
+        value = npub
     );
 
-    if let Some(nip05) = profile_data
+    if let Some(nip05) = profile
         .and_then(|profile| profile.nip05())
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -2040,7 +2016,7 @@ pub fn serve_profile_html(
         );
     }
 
-    if let Some(website) = profile_data
+    if let Some(website) = profile
         .and_then(|profile| profile.website())
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -2061,7 +2037,7 @@ pub fn serve_profile_html(
         );
     }
 
-    if let Some(lud16) = profile_data
+    if let Some(lud16) = profile
         .and_then(|profile| profile.lud16())
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -2075,50 +2051,9 @@ pub fn serve_profile_html(
         );
     }
 
-    let profile_meta_html = if meta_rows.is_empty() {
-        String::new()
-    } else {
-        format!(
-            r#"<div class="damus-profile-meta">{rows}</div>"#,
-            rows = meta_rows
-        )
-    };
+    let profile_meta_html = format!(r#"<div class="damus-profile-meta">{meta_rows}</div>"#);
 
-    // Keep profile_rec alive for the borrowed profile_record fields above.
-    let _profile_rec = profile_rec;
-    let mut recent_notes_html = String::new();
-
-    let notes_filter = Filter::new()
-        .authors([profile_note.pubkey()])
-        .kinds([1])
-        .limit(PROFILE_FEED_RECENT_LIMIT as u64)
-        .build();
-
-    match app
-        .ndb
-        .query(&txn, &[notes_filter], PROFILE_FEED_RECENT_LIMIT as i32)
-    {
-        Ok(mut note_results) => {
-            if note_results.is_empty() {
-                recent_notes_html.push_str(
-                    r#"<section class="damus-feed"><div class="damus-feed-empty">No recent notes yet.</div></section>"#,
-                );
-            } else {
-                note_results.sort_by_key(|result| result.note.created_at());
-                note_results.reverse();
-                recent_notes_html.push_str(r#"<section class="damus-feed">"#);
-                for result in note_results.into_iter().take(PROFILE_FEED_RECENT_LIMIT) {
-                    let note_html = build_feed_item_html(app, &txn, &result.note, &base_url);
-                    recent_notes_html.push_str(&note_html);
-                }
-                recent_notes_html.push_str("</section>");
-            }
-        }
-        Err(err) => {
-            warn!("failed to query recent notes: {err}");
-        }
-    }
-
+    let relay_entries = stored_relay_entries(ndb, txn, pubkey);
     let relay_section_html = if relay_entries.is_empty() {
         String::from(r#"<div class="damus-relays muted">No relay list published yet.</div>"#)
     } else {
@@ -2156,63 +2091,16 @@ pub fn serve_profile_html(
         )
     };
 
-    let base_url = app.config.base_url.clone();
-    let bech32 = nip.to_bech32().unwrap_or_default();
-    // npub, not the requested nprofile: canonicals carry no relay hints.
-    let npub = match nip {
-        Nip19::Pubkey(pk) => pk.to_bech32().ok(),
-        Nip19::Profile(p) => p.public_key.to_bech32().ok(),
-        _ => None,
-    }
-    .unwrap_or_else(|| bech32.clone());
-    let canonical_url = format!("{base_url}/{npub}");
-
-    let fallback_image_url = format!("{base_url}/{bech32}.png");
-    let og_image = if pfp_url_raw.is_empty() {
-        fallback_image_url.clone()
-    } else {
-        pfp_url_raw.to_string()
-    };
-
-    let mut og_description_raw = if about_raw.is_empty() {
-        format!("{} on nostr", display_name_raw)
-    } else {
-        about_raw.to_string()
-    };
-
-    if og_description_raw.is_empty() {
-        og_description_raw = display_name_raw.to_string();
-    }
-
-    let og_image_url_raw = if og_image.trim().is_empty() {
-        fallback_image_url
-    } else {
-        og_image.clone()
-    };
-
-    let page_title_text = format!("{} on nostr", display_name_raw);
-    let og_image_alt_text = format!("{}: {}", display_name_raw, og_description_raw);
-
-    let page_title_html = html_escape::encode_text(&page_title_text).into_owned();
-    let og_description_attr =
-        html_escape::encode_double_quoted_attribute(&og_description_raw).into_owned();
-    let og_image_attr = html_escape::encode_double_quoted_attribute(&og_image_url_raw).into_owned();
-    let og_title_attr = html_escape::encode_double_quoted_attribute(&page_title_text).into_owned();
-    let og_image_alt_attr =
-        html_escape::encode_double_quoted_attribute(&og_image_alt_text).into_owned();
-    let canonical_url_attr =
-        html_escape::encode_double_quoted_attribute(&canonical_url).into_owned();
-
-    let about_html = if about_raw.is_empty() {
+    let about_html = if text.about.is_empty() {
         String::new()
     } else {
-        let about_text = html_escape::encode_text(about_raw)
+        let about_text = html_escape::encode_text(text.about)
             .into_owned()
             .replace("\n", "<br/>");
         format!(r#"<p class="damus-profile-about">{}</p>"#, about_text)
     };
 
-    let main_content_html = format!(
+    format!(
         r#"<article class="damus-card damus-profile-card">
               <header class="damus-profile-header">
                 <img src="{pfp}" alt="{display} profile picture" class="damus-note-avatar" />
@@ -2224,40 +2112,310 @@ pub fn serve_profile_html(
               {about}
               {meta}
               {relays}
-            </article>
-            {recent_notes}"#,
-        pfp = pfp_attr.as_str(),
-        display = display_name_html.as_str(),
+            </article>"#,
+        pfp = pfp_attr,
+        display = display_name_html,
         username = username_html,
         about = about_html,
         meta = profile_meta_html,
         relays = relay_section_html,
-        recent_notes = recent_notes_html,
-    );
+    )
+}
 
-    let mut data = Vec::new();
+/// The `<head>` tags shared by profile and index pages, from already
+/// escaped values.
+struct ProfileHead<'a> {
+    page_title: &'a str,
+    description: &'a str,
+    canonical_url: &'a str,
+    og_type: &'a str,
+    og_image: &'a str,
+    og_image_alt: &'a str,
+}
+
+/// A whole profile-style HTML page around `body`. Every field of `head` is
+/// raw text; this escapes them.
+fn profile_style_page(head: &ProfileHead<'_>, body: &str) -> String {
+    let page_title = html_escape::encode_text(head.page_title);
+    let title_attr = html_escape::encode_double_quoted_attribute(head.page_title);
+    let description = html_escape::encode_double_quoted_attribute(head.description);
+    let canonical_url = html_escape::encode_double_quoted_attribute(head.canonical_url);
+    let og_type = html_escape::encode_double_quoted_attribute(head.og_type);
+    let og_image = html_escape::encode_double_quoted_attribute(head.og_image);
+    let og_image_alt = html_escape::encode_double_quoted_attribute(head.og_image_alt);
+    format!(
+        "<!DOCTYPE html>\n\
+<html lang=\"en\">\n  <head>\n    <meta charset=\"UTF-8\" />\n    <title>{page_title}</title>\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <meta name=\"description\" content=\"{description}\" />\n    <link rel=\"canonical\" href=\"{canonical_url}\" />\n    <link rel=\"preload\" href=\"/fonts/PoetsenOne-Regular.ttf\" as=\"font\" type=\"font/ttf\" crossorigin />\n    <link rel=\"stylesheet\" href=\"/damus.css?v=10\" type=\"text/css\" />\n    <meta property=\"og:title\" content=\"{title_attr}\" />\n    <meta property=\"og:description\" content=\"{description}\" />\n    <meta property=\"og:type\" content=\"{og_type}\" />\n    <meta property=\"og:url\" content=\"{canonical_url}\" />\n    <meta property=\"og:image\" content=\"{og_image}\" />\n    <meta property=\"og:image:alt\" content=\"{og_image_alt}\" />\n    <meta property=\"og:image:height\" content=\"600\" />\n    <meta property=\"og:image:width\" content=\"1200\" />\n    <meta property=\"og:image:type\" content=\"image/png\" />\n    <meta property=\"og:site_name\" content=\"Damus\" />\n    <meta name=\"twitter:card\" content=\"summary_large_image\" />\n    <meta name=\"twitter:title\" content=\"{title_attr}\" />\n    <meta name=\"twitter:description\" content=\"{description}\" />\n    <meta name=\"twitter:image\" content=\"{og_image}\" />\n    <meta name=\"theme-color\" content=\"#bd66ff\" />\n  </head>\n  {body}\n</html>\n",
+    )
+}
+
+/// The profile's canonical URL: the index page of an indexed user, else the
+/// relay-less npub.
+fn profile_canonical_url(app: &Notecrumbs, pubkey: &[u8; 32]) -> String {
+    if let Some(user) = app.config.user_by_pubkey(pubkey) {
+        return app.config.index_url(user);
+    }
+    let npub = PublicKey::from_slice(pubkey)
+        .ok()
+        .and_then(|pk| pk.to_bech32().ok())
+        .unwrap_or_default();
+    format!("{}/{npub}", app.config.base_url)
+}
+
+pub fn serve_profile_html(
+    app: &Notecrumbs,
+    nip: &Nip19,
+    profile_rd: Option<&ProfileRenderData>,
+) -> Result<Response<Full<Bytes>>, Error> {
+    let profile_key = match profile_rd {
+        None | Some(ProfileRenderData::Missing(_)) => {
+            return Ok(profile_not_found()?);
+        }
+
+        Some(ProfileRenderData::Profile(profile_key)) => *profile_key,
+    };
+
+    let txn = Transaction::new(&app.ndb)?;
+
+    let profile_rec = match app.ndb.get_profile_by_key(&txn, profile_key) {
+        Ok(profile_rec) => profile_rec,
+        Err(_) => {
+            return Ok(profile_not_found()?);
+        }
+    };
+
+    let profile_record = profile_rec.record();
+    let profile_data = profile_record.profile();
+    let profile_note_key = NoteKey::new(profile_record.note_key());
+
+    let Ok(profile_note) = app.ndb.get_note_by_key(&txn, profile_note_key) else {
+        return Ok(profile_not_found()?);
+    };
+    let pubkey = profile_note.pubkey();
+    let base_url = app.config.base_url.clone();
+
+    let card_html = build_profile_card_html(&app.ndb, &txn, profile_data, pubkey);
+
+    let mut recent_notes_html = String::new();
+
+    let notes_filter = Filter::new()
+        .authors([pubkey])
+        .kinds([1])
+        .limit(PROFILE_FEED_RECENT_LIMIT as u64)
+        .build();
+
+    match app
+        .ndb
+        .query(&txn, &[notes_filter], PROFILE_FEED_RECENT_LIMIT as i32)
+    {
+        Ok(mut note_results) => {
+            if note_results.is_empty() {
+                recent_notes_html.push_str(
+                    r#"<section class="damus-feed"><div class="damus-feed-empty">No recent notes yet.</div></section>"#,
+                );
+            } else {
+                note_results.sort_by_key(|result| result.note.created_at());
+                note_results.reverse();
+                recent_notes_html.push_str(r#"<section class="damus-feed">"#);
+                for result in note_results.into_iter().take(PROFILE_FEED_RECENT_LIMIT) {
+                    let note_html = build_feed_item_html(app, &txn, &result.note, &base_url);
+                    recent_notes_html.push_str(&note_html);
+                }
+                recent_notes_html.push_str("</section>");
+            }
+        }
+        Err(err) => {
+            warn!("failed to query recent notes: {err}");
+        }
+    }
+
+    let text = ProfileText::new(profile_data);
+    let bech32 = nip.to_bech32().unwrap_or_default();
+    let canonical_url = profile_canonical_url(app, pubkey);
+    let og_image = text
+        .picture
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{base_url}/{bech32}.png"));
+    let og_description = if text.about.is_empty() {
+        format!("{} on nostr", text.display_name)
+    } else {
+        text.about.to_string()
+    };
+    let page_title = format!("{} on nostr", text.display_name);
+    let og_image_alt = format!("{}: {}", text.display_name, og_description);
+
+    let main_content_html = format!("{card_html}\n            {recent_notes_html}");
     let scripts = format!("{LOCAL_TIME_SCRIPT}{DAMUS_PLATFORM_SCRIPT}");
     let cta_url = format!("nostr:{bech32}");
-    let body = render_shell_body(&base_url, false, &cta_url, false, &main_content_html, &scripts);
-
-    let page = format!(
-        "<!DOCTYPE html>\n\
-<html lang=\"en\">\n  <head>\n    <meta charset=\"UTF-8\" />\n    <title>{page_title}</title>\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <meta name=\"description\" content=\"{og_description}\" />\n    <link rel=\"canonical\" href=\"{canonical_url}\" />\n    <link rel=\"preload\" href=\"/fonts/PoetsenOne-Regular.ttf\" as=\"font\" type=\"font/ttf\" crossorigin />\n    <link rel=\"stylesheet\" href=\"/damus.css?v=9\" type=\"text/css\" />\n    <meta property=\"og:title\" content=\"{og_title}\" />\n    <meta property=\"og:description\" content=\"{og_description}\" />\n    <meta property=\"og:type\" content=\"profile\" />\n    <meta property=\"og:url\" content=\"{canonical_url}\" />\n    <meta property=\"og:image\" content=\"{og_image}\" />\n    <meta property=\"og:image:alt\" content=\"{og_image_alt}\" />\n    <meta property=\"og:image:height\" content=\"600\" />\n    <meta property=\"og:image:width\" content=\"1200\" />\n    <meta property=\"og:image:type\" content=\"image/png\" />\n    <meta property=\"og:site_name\" content=\"Damus\" />\n    <meta name=\"twitter:card\" content=\"summary_large_image\" />\n    <meta name=\"twitter:title\" content=\"{og_title}\" />\n    <meta name=\"twitter:description\" content=\"{og_description}\" />\n    <meta name=\"twitter:image\" content=\"{og_image}\" />\n    <meta name=\"theme-color\" content=\"#bd66ff\" />\n  </head>\n  {body}\n</html>\n",
-        page_title = page_title_html,
-        og_description = og_description_attr,
-        og_image = og_image_attr,
-        og_image_alt = og_image_alt_attr,
-        og_title = og_title_attr,
-        canonical_url = canonical_url_attr,
-        body = body,
+    let body = render_shell_body(
+        &base_url,
+        false,
+        &cta_url,
+        false,
+        &main_content_html,
+        &scripts,
     );
 
-    let _ = data.write(page.as_bytes());
+    let page = profile_style_page(
+        &ProfileHead {
+            page_title: &page_title,
+            description: &og_description,
+            canonical_url: &canonical_url,
+            og_type: "profile",
+            og_image: &og_image,
+            og_image_alt: &og_image_alt,
+        },
+        &body,
+    );
 
     Ok(Response::builder()
         .header(header::CONTENT_TYPE, "text/html")
         .status(StatusCode::OK)
-        .body(Full::new(Bytes::from(data)))?)
+        .body(Full::new(Bytes::from(page)))?)
+}
+
+/// One kind-30023 article as an index row: title, summary and hero image,
+/// linking to its canonical URL.
+fn build_index_article_html(app: &Notecrumbs, note: &Note) -> String {
+    let meta = extract_article_metadata(note);
+    let href = html_escape::encode_double_quoted_attribute(&canonical_url(app, note)).into_owned();
+    let title = meta.title.as_deref().unwrap_or("Untitled article");
+    let title_html = html_escape::encode_text(title);
+    let published = meta.published_at.unwrap_or_else(|| note.created_at());
+    let time_html = html_escape::encode_text(&format_relative_time(published)).into_owned();
+    let image_html = meta
+        .image
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(|url| {
+            format!(
+                r#"<a href="{href}"><img src="{src}" class="damus-article-hero" alt="" loading="lazy" /></a>"#,
+                src = html_escape::encode_double_quoted_attribute(url),
+            )
+        })
+        .unwrap_or_default();
+    let summary_html = meta
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            format!(
+                r#"<p class="damus-article-summary">{}</p>"#,
+                html_escape::encode_text(s)
+            )
+        })
+        .unwrap_or_default();
+
+    format!(
+        r#"<article class="damus-feed-item damus-index-article">
+          <div class="damus-feed-main">
+            <div class="damus-feed-meta">
+              <span class="damus-feed-handle">Article</span>
+              <span class="damus-feed-dot">·</span>
+              <a href="{href}" class="damus-feed-time">{time}</a>
+            </div>
+            <h2 class="damus-index-article-title"><a href="{href}">{title}</a></h2>
+            {summary}
+            {image}
+          </div>
+        </article>"#,
+        href = href,
+        time = time_html,
+        title = title_html,
+        summary = summary_html,
+        image = image_html,
+    )
+}
+
+/// An indexed user's index page: their profile card, then one page of their
+/// top-level notes and articles (see `index_page`), newest first, with an
+/// "Older" link when more remain. `before` is the `?before=` bound, if any.
+pub fn serve_index_html(
+    app: &Notecrumbs,
+    user: &IndexedUser,
+    before: Option<u64>,
+) -> Result<Response<Full<Bytes>>, Error> {
+    let base_url = app.config.base_url.clone();
+    let index_url = app.config.index_url(user);
+    let txn = Transaction::new(&app.ndb)?;
+
+    let profile_rec = app.ndb.get_profile_by_pubkey(&txn, &user.pubkey).ok();
+    let profile = profile_rec.as_ref().and_then(|r| r.record().profile());
+    let text = ProfileText::new(profile);
+
+    let card_html = build_profile_card_html(&app.ndb, &txn, profile, &user.pubkey);
+
+    let page = index_page::index_page(&app.ndb, &txn, &user.pubkey, before);
+    let mut feed_html = String::new();
+    for note in &page.posts {
+        if note.kind() == 30023 {
+            feed_html.push_str(&build_index_article_html(app, note));
+        } else {
+            feed_html.push_str(&build_feed_item_html(app, &txn, note, &base_url));
+        }
+    }
+    if feed_html.is_empty() {
+        feed_html.push_str(r#"<div class="damus-feed-empty">No posts yet.</div>"#);
+    }
+    let older_html = page
+        .older
+        .map(|older| {
+            format!(
+                r#"<nav class="damus-index-pager"><a href="{href}" rel="next">Older posts</a></nav>"#,
+                href = html_escape::encode_double_quoted_attribute(&format!(
+                    "{index_url}?before={older}"
+                )),
+            )
+        })
+        .unwrap_or_default();
+
+    // Older pages are their own canonical URL; page one is the bare index.
+    let canonical_url = match before {
+        Some(before) => format!("{index_url}?before={before}"),
+        None => index_url.clone(),
+    };
+    let npub = PublicKey::from_slice(&user.pubkey)
+        .ok()
+        .and_then(|pk| pk.to_bech32().ok())
+        .unwrap_or_default();
+    let og_image = text
+        .picture
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{base_url}/{npub}.png"));
+    let description = if text.about.is_empty() {
+        format!("{} on nostr", text.display_name)
+    } else {
+        text.about.to_string()
+    };
+
+    let center = format!(
+        r#"{card_html}
+        <section class="damus-feed">{feed_html}</section>
+        {older_html}"#
+    );
+    let scripts = format!("{LOCAL_TIME_SCRIPT}{DAMUS_PLATFORM_SCRIPT}");
+    let cta_url = format!("nostr:{npub}");
+    let active_home = user.name.is_none();
+    let body = render_shell_body(&base_url, active_home, &cta_url, false, &center, &scripts);
+
+    let html = profile_style_page(
+        &ProfileHead {
+            page_title: text.display_name,
+            description: &description,
+            canonical_url: &canonical_url,
+            og_type: "profile",
+            og_image: &og_image,
+            og_image_alt: text.display_name,
+        },
+        &body,
+    );
+
+    Ok(Response::builder()
+        .header(header::CONTENT_TYPE, "text/html")
+        .status(StatusCode::OK)
+        .body(Full::new(Bytes::from(html)))?)
 }
 
 /// Renders the x.com-style left navigation rail shared by the home feed and
@@ -2492,7 +2650,7 @@ pub fn serve_home_feed(app: &Notecrumbs) -> Result<Response<Full<Bytes>>, Error>
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="description" content="{description}" />
     <link rel="preload" href="/fonts/PoetsenOne-Regular.ttf" as="font" type="font/ttf" crossorigin />
-    <link rel="stylesheet" href="/damus.css?v=9" type="text/css" />
+    <link rel="stylesheet" href="/damus.css?v=10" type="text/css" />
     <meta property="og:title" content="{og_title}" />
     <meta property="og:description" content="{description}" />
     <meta property="og:type" content="website" />
@@ -2738,7 +2896,7 @@ pub fn serve_note_html(
     <meta name="description" content="{og_description}" />
     <link rel="canonical" href="{canonical_url}" />
     <link rel="preload" href="/fonts/PoetsenOne-Regular.ttf" as="font" type="font/ttf" crossorigin />
-    <link rel="stylesheet" href="/damus.css?v=9" type="text/css" />
+    <link rel="stylesheet" href="/damus.css?v=10" type="text/css" />
     <meta property="og:title" content="{og_title}" />
     <meta property="og:description" content="{og_description}" />
     <meta property="og:type" content="{og_type}" />

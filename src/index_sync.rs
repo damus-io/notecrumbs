@@ -93,15 +93,41 @@ impl LiveSubs for Session {
     }
 }
 
-/// Split NIP-65 `r` tags, given as `(url, marker)`, into `(read, write)`
-/// relays. A marker-less tag (or one with an unknown marker) counts as both;
-/// invalid URLs are dropped and duplicates collapsed, keeping first order.
-pub fn parse_relay_list<'a>(
-    tags: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
-) -> (Vec<RelayUrl>, Vec<RelayUrl>) {
+/// One NIP-65 `r` tag: `["r", url]` or `["r", url, marker]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelayTag<'a> {
+    pub url: &'a str,
+    /// `read`, `write`, or `None` for both.
+    pub marker: Option<&'a str>,
+}
+
+/// A user's NIP-65 relay list, split by marker.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RelayList {
+    /// Where they read: other people's mentions of them.
+    pub read: Vec<RelayUrl>,
+    /// Where they write: their own events.
+    pub write: Vec<RelayUrl>,
+}
+
+/// The newest relay list a user has in nostrdb, reduced to the relays the
+/// sync follows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredRelayList {
+    /// `created_at` of the kind 10002 it came from, so only a newer one
+    /// replaces it.
+    pub created_at: u64,
+    /// [`RelayList::sync_relays`] of that list.
+    pub relays: Vec<RelayUrl>,
+}
+
+/// Split NIP-65 `r` tags into read and write relays. A marker-less tag (or
+/// one with an unknown marker) counts as both; invalid URLs are dropped and
+/// duplicates collapsed, keeping first order.
+pub fn parse_relay_list<'a>(tags: impl IntoIterator<Item = RelayTag<'a>>) -> RelayList {
     let mut read = Vec::new();
     let mut write = Vec::new();
-    for (url, marker) in tags {
+    for RelayTag { url, marker } in tags {
         let Ok(relay) = RelayUrl::parse(url.trim()) else {
             continue;
         };
@@ -117,38 +143,45 @@ pub fn parse_relay_list<'a>(
             write.push(relay);
         }
     }
-    (read, write)
+    RelayList { read, write }
 }
 
-/// `(read, write)` relays of a kind 10002 relay list note.
-pub fn relays_from_10002(note: &Note) -> (Vec<RelayUrl>, Vec<RelayUrl>) {
+/// The relay list of a kind 10002 note.
+pub fn relays_from_10002(note: &Note) -> RelayList {
     parse_relay_list(note.tags().iter().filter_map(|tag| {
         if tag.count() < 2 || tag.get_str(0) != Some("r") {
             return None;
         }
-        Some((tag.get_str(1)?, tag.get_str(2)))
+        Some(RelayTag {
+            url: tag.get_str(1)?,
+            marker: tag.get_str(2),
+        })
     }))
 }
 
-/// The relays one user contributes to the sync: write relays first (where
-/// their own events live), then read relays, capped at
-/// [`MAX_RELAYS_PER_USER`].
-fn user_relays(read: Vec<RelayUrl>, write: Vec<RelayUrl>) -> Vec<RelayUrl> {
-    let mut out: Vec<RelayUrl> = Vec::new();
-    for relay in write.into_iter().chain(read) {
-        if out.len() == MAX_RELAYS_PER_USER {
-            break;
+impl RelayList {
+    /// The relays this user contributes to the sync: write relays first
+    /// (where their own events live), then read relays, capped at
+    /// [`MAX_RELAYS_PER_USER`].
+    pub fn sync_relays(self) -> Vec<RelayUrl> {
+        let mut out: Vec<RelayUrl> = Vec::new();
+        for relay in self.write.into_iter().chain(self.read) {
+            if out.len() == MAX_RELAYS_PER_USER {
+                break;
+            }
+            if !out.contains(&relay) {
+                out.push(relay);
+            }
         }
-        if !out.contains(&relay) {
-            out.push(relay);
-        }
+        out
     }
-    out
 }
 
-/// The newest relay list each user has in nostrdb, as
-/// `pubkey → (created_at, capped relays)`.
-fn stored_relay_lists(ndb: &Ndb, users: &[IndexedUser]) -> HashMap<[u8; 32], (u64, Vec<RelayUrl>)> {
+/// The newest relay list each user has in nostrdb.
+fn stored_relay_lists(
+    ndb: &Ndb,
+    users: &[IndexedUser],
+) -> HashMap<[u8; 32], StoredRelayList> {
     let mut lists = HashMap::new();
     let Ok(txn) = Transaction::new(ndb) else {
         warn!("index sync: could not open a transaction to read relay lists");
@@ -164,10 +197,12 @@ fn stored_relay_lists(ndb: &Ndb, users: &[IndexedUser]) -> HashMap<[u8; 32], (u6
             continue;
         };
         if let Some(result) = results.first() {
-            let (read, write) = relays_from_10002(&result.note);
             lists.insert(
                 user.pubkey,
-                (result.note.created_at(), user_relays(read, write)),
+                StoredRelayList {
+                    created_at: result.note.created_at(),
+                    relays: relays_from_10002(&result.note).sync_relays(),
+                },
             );
         }
     }
@@ -248,9 +283,11 @@ async fn run<S: LiveSubs>(ndb: Ndb, subs: S, users: Vec<IndexedUser>, configured
     let mut subscribed = HashSet::new();
     let initial = fresh_relays(
         &subscribed,
-        configured
-            .into_iter()
-            .chain(lists.values().flat_map(|(_, r)| r.iter().cloned())),
+        configured.into_iter().chain(
+            lists
+                .values()
+                .flat_map(|stored| stored.relays.iter().cloned()),
+        ),
     );
     subscribe_on(&subs, &users, since, initial, &mut subscribed);
 
@@ -286,14 +323,19 @@ async fn run<S: LiveSubs>(ndb: Ndb, subs: S, users: Vec<IndexedUser>, configured
                 };
                 let newer = lists
                     .get(note.pubkey())
-                    .is_none_or(|(at, _)| note.created_at() > *at);
+                    .is_none_or(|stored| note.created_at() > stored.created_at);
                 if !newer {
                     continue;
                 }
-                let (read, write) = relays_from_10002(&note);
-                let relays = user_relays(read, write);
+                let relays = relays_from_10002(&note).sync_relays();
                 candidates.extend(relays.iter().cloned());
-                lists.insert(*note.pubkey(), (note.created_at(), relays));
+                lists.insert(
+                    *note.pubkey(),
+                    StoredRelayList {
+                        created_at: note.created_at(),
+                        relays,
+                    },
+                );
             }
         }
 
@@ -434,17 +476,18 @@ mod tests {
 
     #[test]
     fn parse_relay_list_markers() {
-        let (read, write) = parse_relay_list([
-            ("wss://both.example.com", None),
-            ("wss://read.example.com", Some("read")),
-            ("wss://write.example.com", Some("write")),
-            ("wss://odd.example.com", Some("sometimes")),
-            ("not a url", None),
-            ("https://web.example.com", None),
-            ("wss://both.example.com", None),
+        let tag = |url, marker| RelayTag { url, marker };
+        let list = parse_relay_list([
+            tag("wss://both.example.com", None),
+            tag("wss://read.example.com", Some("read")),
+            tag("wss://write.example.com", Some("write")),
+            tag("wss://odd.example.com", Some("sometimes")),
+            tag("not a url", None),
+            tag("https://web.example.com", None),
+            tag("wss://both.example.com", None),
         ]);
         assert_eq!(
-            urls(&read),
+            urls(&list.read),
             vec![
                 "wss://both.example.com",
                 "wss://read.example.com",
@@ -452,7 +495,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            urls(&write),
+            urls(&list.write),
             vec![
                 "wss://both.example.com",
                 "wss://write.example.com",
@@ -462,11 +505,11 @@ mod tests {
     }
 
     #[test]
-    fn user_relays_prefers_write_and_caps() {
+    fn sync_relays_prefers_write_and_caps() {
         let relay = |i: usize| RelayUrl::parse(&format!("wss://r{i}.example.com")).unwrap();
         let write: Vec<RelayUrl> = (0..3).map(relay).collect();
         let read: Vec<RelayUrl> = (2..20).map(relay).collect();
-        let out = user_relays(read, write);
+        let out = RelayList { read, write }.sync_relays();
         assert_eq!(out.len(), MAX_RELAYS_PER_USER);
         assert_eq!(out[..3], (0..3).map(relay).collect::<Vec<_>>()[..]);
         let unique: HashSet<_> = out.iter().collect();
@@ -544,18 +587,18 @@ mod tests {
             pubkey: keys.public_key().to_bytes(),
         };
         let lists = stored_relay_lists(&ndb, std::slice::from_ref(&u));
-        let (at, relays) = lists.get(&u.pubkey).expect("relay list found");
-        assert_eq!(*at, 1_700_000_100);
+        let stored = lists.get(&u.pubkey).expect("relay list found");
+        assert_eq!(stored.created_at, 1_700_000_100);
         assert_eq!(
-            urls(relays),
+            urls(&stored.relays),
             vec!["wss://w.example.com", "wss://r.example.com"]
         );
 
         let txn = Transaction::new(&ndb).expect("txn");
         let note = ndb.get_note_by_id(&txn, &new.id.to_bytes()).expect("note");
-        let (read, write) = relays_from_10002(&note);
-        assert_eq!(urls(&read), vec!["wss://r.example.com"]);
-        assert_eq!(urls(&write), vec!["wss://w.example.com"]);
+        let list = relays_from_10002(&note);
+        assert_eq!(urls(&list.read), vec!["wss://r.example.com"]);
+        assert_eq!(urls(&list.write), vec!["wss://w.example.com"]);
     }
 
     async fn wait_for(ndb: &Ndb, sub: nostrdb::Subscription, n: usize) {

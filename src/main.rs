@@ -2102,4 +2102,179 @@ mod tests {
         assert_eq!(entries[0].0, format!("n{}", feed::FEED_SIZE + 4));
         assert_eq!(entries.last().unwrap().0, "n5");
     }
+
+    // ---- end to end: personal mode ----
+
+    /// Every route personal mode serves, against one seeded database: the
+    /// owner's profile, two top-level notes, a reply and an article, plus a
+    /// stranger's reply to the owner. Nothing may touch a relay.
+    #[tokio::test]
+    async fn personal_mode_end_to_end() {
+        let (app, owner) = personal_app_with_owner("personal-e2e").await;
+        let stranger = Keys::generate();
+
+        let profile = EventBuilder::metadata(&Metadata::new().name("owner"))
+            .sign_with_keys(&owner)
+            .expect("sign metadata");
+        let first = sign_note(&owner, "First post on the blog", NOON_JAN_1_2024);
+        let second = sign_note(&owner, "Second post on the blog", NOON_JAN_1_2024 + 3600);
+        let reply = EventBuilder::text_note("an owner reply")
+            .tag(
+                Tag::parse([
+                    "e",
+                    &EventId::from_slice(&[1u8; 32]).unwrap().to_hex(),
+                    "",
+                    "root",
+                ])
+                .unwrap(),
+            )
+            .custom_created_at(Timestamp::from(NOON_JAN_1_2024 + 2 * 3600))
+            .sign_with_keys(&owner)
+            .expect("sign reply");
+        let article = EventBuilder::long_form_text_note("article body")
+            .tag(Tag::identifier("my-article"))
+            .tag(Tag::parse(["title", "My Article"]).unwrap())
+            .custom_created_at(Timestamp::from(NOON_JAN_1_2024 + 3 * 3600))
+            .sign_with_keys(&owner)
+            .expect("sign article");
+        let stranger_reply = EventBuilder::text_note("a stranger replies")
+            .tag(Tag::parse(["e", &first.id.to_hex(), "", "root"]).unwrap())
+            .tag(Tag::public_key(owner.public_key()))
+            .custom_created_at(Timestamp::from(NOON_JAN_1_2024 + 4 * 3600))
+            .sign_with_keys(&stranger)
+            .expect("sign stranger reply");
+        for event in [&profile, &first, &second, &reply, &article, &stranger_reply] {
+            ingest(&app, event).await;
+        }
+        let base = "https://example.com";
+        let first_path = stored_permalink(&app, &first, None);
+        let second_path = stored_permalink(&app, &second, None);
+        let article_path = stored_permalink(&app, &article, None);
+        assert_eq!(article_path, "/2024/01/01/my-article");
+
+        // `/` is the owner's blog: the three top-level posts, no reply.
+        let resp = serve_path(&app, "/").await.expect("/");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_string(resp).await;
+        for path in [&first_path, &second_path, &article_path] {
+            assert!(body.contains(&format!("{base}{path}")), "/ lists {path}");
+        }
+        assert!(!body.contains("an owner reply"));
+        assert!(!body.contains("a stranger replies"));
+        assert!(body.contains(&format!(
+            r#"<link rel="alternate" type="application/atom+xml" title="owner" href="{base}/feed.xml" />"#
+        )));
+
+        // A permalink is its own canonical.
+        let resp = serve_path(&app, &first_path).await.expect("permalink");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(body_string(resp).await.contains(&format!(
+            r#"<link rel="canonical" href="{base}{first_path}" />"#
+        )));
+
+        // Wrong slug words: 301 to the canonical.
+        let sid = permalink::short_id(first.id.as_bytes());
+        let resp = serve_path(&app, &format!("/2024/01/01/stale-words-{sid}"))
+            .await
+            .expect("stale slug");
+        assert_eq!(resp.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(location(&resp), first_path);
+
+        // The owner's nevent: 301 to the permalink.
+        let nevent = Nip19Event::new(second.id).to_bech32().unwrap();
+        let resp = serve_path(&app, &format!("/{nevent}"))
+            .await
+            .expect("owner nevent");
+        assert_eq!(resp.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(location(&resp), second_path);
+
+        // The feed: the same three posts, newest first.
+        let resp = serve_path(&app, "/feed.xml").await.expect("feed");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()[header::CONTENT_TYPE],
+            "application/atom+xml; charset=utf-8"
+        );
+        let links: Vec<String> = feed_entries(&body_string(resp).await)
+            .into_iter()
+            .map(|(_, link)| link)
+            .collect();
+        assert_eq!(
+            links,
+            [&article_path, &second_path, &first_path].map(|p| format!("{base}{p}"))
+        );
+
+        // The sitemap: the index and the owner's three posts, nothing else.
+        let resp = serve_path(&app, "/sitemap.xml").await.expect("sitemap");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let xml = body_string(resp).await;
+        let doc = roxmltree::Document::parse(&xml).expect("sitemap parses as XML");
+        let mut locs: Vec<&str> = doc
+            .descendants()
+            .filter(|n| n.has_tag_name("loc"))
+            .filter_map(|n| n.text())
+            .collect();
+        locs.sort_unstable();
+        let mut expected: Vec<String> =
+            [&"/".to_string(), &first_path, &second_path, &article_path]
+                .iter()
+                .map(|p| format!("{base}{p}"))
+                .collect();
+        expected.sort_unstable();
+        assert_eq!(locs, expected);
+
+        // An unknown note is simply not here.
+        let resp = serve_path(&app, &format!("/{}", unknown_nevent()))
+            .await
+            .expect("unknown nevent");
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // The stranger's reply renders, but asks not to be indexed.
+        assert!(note_page(&app, &stranger_reply).await.contains(NOINDEX));
+
+        assert_eq!(
+            stream_calls(&app).await,
+            0,
+            "personal mode fetched on request"
+        );
+    }
+
+    /// Walking `?before=` links from `/` over the HTTP routes visits every
+    /// post exactly once, including posts made in the same second.
+    #[tokio::test]
+    async fn personal_index_pages_walk_every_post() {
+        let (app, owner) = personal_app_with_owner("personal-e2e-pages").await;
+        let total = index_page::INDEX_PAGE_SIZE * 2 + 5;
+        for i in 0..total {
+            // Two posts per second, so page edges land inside a second.
+            let at = NOON_JAN_1_2024 + (i / 2) as u64;
+            ingest(&app, &sign_note(&owner, &format!("walk post {i:03}"), at)).await;
+        }
+
+        let mut seen = Vec::new();
+        let mut target = "/".to_string();
+        for _ in 0..10 {
+            let resp = serve_path(&app, &target).await.expect("index page");
+            assert_eq!(resp.status(), StatusCode::OK, "{target}");
+            let body = body_string(resp).await;
+            seen.extend(
+                body.match_indices("walk post ")
+                    .map(|(at, _)| body[at..at + 13].to_string()),
+            );
+            // Follow the pager's "Older posts" link, not the canonical.
+            let Some(nav) = body.find(r#"<nav class="damus-index-pager"><a href=""#) else {
+                break;
+            };
+            let href = &body[nav..];
+            let href = &href[href.find("href=\"").unwrap() + 6..];
+            let href = &href[..href.find('"').expect("closing quote")];
+            target = href
+                .strip_prefix("https://example.com")
+                .expect(href)
+                .replace("&amp;", "&");
+        }
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), total, "{seen:?}");
+    }
 }

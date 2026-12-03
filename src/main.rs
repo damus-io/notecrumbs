@@ -31,6 +31,7 @@ mod fonts;
 mod gradient;
 mod html;
 mod nip19;
+mod permalink;
 mod pfp;
 mod relay_pool;
 mod render;

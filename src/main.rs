@@ -674,6 +674,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let relays: Vec<&str> = config.relays.iter().map(String::as_str).collect();
     let relay_pool = Arc::new(RelayPool::new(keys.clone(), &relays).await?);
     spawn_relay_pool_metrics_logger(relay_pool.clone());
+    // Idle until something subscribes; costs nothing in gateway mode.
+    relay_pool.spawn_ingest(ndb.clone());
     let default_pfp = egui::ImageData::Color(Arc::new(get_default_pfp()));
     let background = egui::ImageData::Color(Arc::new(get_gradient()));
     let font_data = egui::FontData::from_static(include_bytes!("../fonts/NotoSans-Regular.ttf"));

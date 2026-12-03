@@ -18,7 +18,8 @@ use tracing::{error, info};
 
 use crate::{
     error::Error,
-    render::{ProfileRenderData, RenderData},
+    permalink::Resolved,
+    render::{NoteRenderData, ProfileRenderData, RenderData},
 };
 use nostr_sdk::prelude::*;
 use nostrdb::{Config as NdbConfig, Filter, Ndb, NoteKey, Transaction};
@@ -577,6 +578,10 @@ async fn serve_path(app: &Notecrumbs, path: &str) -> Result<Response<Full<Bytes>
         _ => {}
     }
 
+    if let Some(response) = serve_permalink(app, path).await? {
+        return Ok(response);
+    }
+
     let is_png = path.ends_with(".png");
     let is_json = path.ends_with(".json");
     let until = if is_png {
@@ -611,17 +616,114 @@ async fn serve_path(app: &Notecrumbs, path: &str) -> Result<Response<Full<Bytes>
         }
     };
 
+    // Personal mode: the owner's notes live at their permalinks, so send
+    // HTML visitors there. Images and JSON stay on the bech32 URL.
+    if !is_png && !is_json {
+        if let Some(location) = owner_permalink(app, &render_data)? {
+            return redirect(&location);
+        }
+    }
+
     if app.config.fetch_on_demand() {
         fetch_on_request(app, &nip19, &mut render_data).await?;
     } else if render_data.needs_note() {
         // Personal mode serves only what sync stored; a note it doesn't have
         // is simply not here.
-        return Ok(Response::builder()
-            .status(StatusCode::NOT_FOUND)
-            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-            .body(Full::new(Bytes::from("Note not found\n")))?);
+        return note_not_found();
     }
 
+    respond(app, &nip19, render_data, is_png, is_json)
+}
+
+/// Serve `path` as an indexed user's permalink. `Ok(None)` when it isn't one
+/// (not the permalink shape, or no indexed user under that prefix), so the
+/// caller falls through to bech32 routing.
+async fn serve_permalink(
+    app: &Notecrumbs,
+    path: &str,
+) -> Result<Option<Response<Full<Bytes>>>, Error> {
+    let Ok(decoded) = percent_encoding::percent_decode_str(path).decode_utf8() else {
+        return Ok(None);
+    };
+    let Some(link) = permalink::parse_permalink(&decoded) else {
+        return Ok(None);
+    };
+    let Some(user) = app.config.user_by_prefix(link.prefix) else {
+        return Ok(None);
+    };
+
+    let (nip19, mut render_data) = {
+        let txn = Transaction::new(&app.ndb)?;
+        let key = match permalink::resolve(&app.ndb, &txn, &user.pubkey, &link) {
+            Resolved::Found(key) => key,
+            Resolved::Redirect(canonical) => {
+                let suffix = if link.png { ".png" } else { "" };
+                let location = format!("{}{suffix}", permalink::encode_path(&canonical));
+                return redirect(&location).map(Some);
+            }
+            Resolved::NotFound => return note_not_found().map(Some),
+        };
+        let Ok(note) = app.ndb.get_note_by_key(&txn, key) else {
+            return note_not_found().map(Some);
+        };
+
+        let profile_rd = match app.ndb.get_profilekey_by_pubkey(&txn, &user.pubkey) {
+            Ok(profile_key) => ProfileRenderData::Profile(profile_key),
+            Err(_) => ProfileRenderData::Missing(user.pubkey),
+        };
+        let render_data = RenderData::note(NoteRenderData::Note(key), Some(profile_rd));
+        (nip19::relayless_nip19(&note), render_data)
+    };
+
+    if app.config.fetch_on_demand() {
+        fetch_on_request(app, &nip19, &mut render_data).await?;
+    }
+
+    respond(app, &nip19, render_data, link.png, false).map(Some)
+}
+
+/// In personal mode, the encoded permalink path of a stored note by the
+/// owner, if `render_data` is one. Always `None` in gateway mode.
+fn owner_permalink(app: &Notecrumbs, render_data: &RenderData) -> Result<Option<String>, Error> {
+    let Some(owner) = app.config.owner() else {
+        return Ok(None);
+    };
+    let Some(NoteRenderData::Note(key)) = render_data.note_render_data() else {
+        return Ok(None);
+    };
+    let txn = Transaction::new(&app.ndb)?;
+    let Ok(note) = app.ndb.get_note_by_key(&txn, *key) else {
+        return Ok(None);
+    };
+    if note.pubkey() != &owner.pubkey {
+        return Ok(None);
+    }
+    Ok(permalink::permalink_path(&note, owner.name.as_deref())
+        .map(|path| permalink::encode_path(&path)))
+}
+
+fn redirect(location: &str) -> Result<Response<Full<Bytes>>, Error> {
+    Ok(Response::builder()
+        .status(StatusCode::MOVED_PERMANENTLY)
+        .header(header::LOCATION, location)
+        .body(Full::new(Bytes::new()))?)
+}
+
+fn note_not_found() -> Result<Response<Full<Bytes>>, Error> {
+    Ok(Response::builder()
+        .status(StatusCode::NOT_FOUND)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .body(Full::new(Bytes::from("Note not found\n")))?)
+}
+
+/// Render resolved data as a PNG, JSON or the HTML page.
+fn respond(
+    app: &Notecrumbs,
+    nip19: &Nip19,
+    render_data: RenderData,
+    is_png: bool,
+    is_json: bool,
+) -> Result<Response<Full<Bytes>>, Error> {
     if is_png {
         let data = render::render_note(app, &render_data);
 
@@ -638,9 +740,9 @@ async fn serve_path(app: &Notecrumbs, path: &str) -> Result<Response<Full<Bytes>
         }
     } else {
         match render_data {
-            RenderData::Note(note_rd) => html::serve_note_html(app, &nip19, &note_rd),
+            RenderData::Note(note_rd) => html::serve_note_html(app, nip19, &note_rd),
             RenderData::Profile(profile_rd) => {
-                html::serve_profile_html(app, &nip19, profile_rd.as_ref())
+                html::serve_profile_html(app, nip19, profile_rd.as_ref())
             }
         }
     }
@@ -1160,8 +1262,20 @@ mod tests {
     use nostr::nips::nip19::Nip19Event;
 
     /// A `Notecrumbs` over an empty temp nostrdb and a relay pool with no
-    /// relays, so nothing a test does can reach the network.
+    /// relays, so nothing a test does can reach the network. Personal mode
+    /// gets a random owner.
     async fn test_app(mode: Mode, prefix: &str) -> Notecrumbs {
+        let users = match mode {
+            Mode::Personal => vec![IndexedUser {
+                name: None,
+                pubkey: Keys::generate().public_key().to_bytes(),
+            }],
+            Mode::Gateway => vec![],
+        };
+        test_app_with_users(mode, prefix, users).await
+    }
+
+    async fn test_app_with_users(mode: Mode, prefix: &str, users: Vec<IndexedUser>) -> Notecrumbs {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .expect("time went backwards")
@@ -1170,14 +1284,6 @@ mod tests {
         std::fs::create_dir_all(&db_dir).expect("create test db dir");
         let ndb = Ndb::new(&db_dir.to_string_lossy(), &NdbConfig::new()).expect("open ndb");
 
-        let owner = Keys::generate();
-        let users = match mode {
-            Mode::Personal => vec![IndexedUser {
-                name: None,
-                pubkey: owner.public_key().to_bytes(),
-            }],
-            Mode::Gateway => vec![],
-        };
         let config = Arc::new(Config {
             mode,
             base_url: "https://example.com".to_string(),
@@ -1269,5 +1375,258 @@ mod tests {
             .await
             .expect("gateway request finished");
         assert!(stream_calls(&app).await > 0);
+    }
+
+    // ---- permalinks ----
+
+    /// 2024-01-01T12:00:00Z
+    const NOON_JAN_1_2024: u64 = 1_704_110_400;
+
+    fn sign_note(keys: &Keys, content: &str, created_at: u64) -> Event {
+        EventBuilder::text_note(content)
+            .custom_created_at(Timestamp::from(created_at))
+            .sign_with_keys(keys)
+            .expect("sign note")
+    }
+
+    async fn ingest(app: &Notecrumbs, event: &Event) {
+        let id = event.id.to_bytes();
+        let sub = app
+            .ndb
+            .subscribe(&[Filter::new().ids([&id]).build()])
+            .expect("ndb subscribe");
+        app.ndb.process_event(&event.as_json()).expect("ingest");
+        tokio::time::timeout(Duration::from_secs(5), app.ndb.wait_for_notes(sub, 1))
+            .await
+            .expect("note ingested before timeout")
+            .expect("wait_for_notes");
+    }
+
+    /// The unencoded permalink path of a stored event.
+    fn stored_permalink(app: &Notecrumbs, event: &Event, prefix: Option<&str>) -> String {
+        let txn = Transaction::new(&app.ndb).unwrap();
+        let note = app.ndb.get_note_by_id(&txn, event.id.as_bytes()).unwrap();
+        permalink::permalink_path(&note, prefix).unwrap()
+    }
+
+    async fn body_string(resp: Response<Full<Bytes>>) -> String {
+        use http_body_util::BodyExt;
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    fn location(resp: &Response<Full<Bytes>>) -> &str {
+        resp.headers()
+            .get(header::LOCATION)
+            .expect("Location header")
+            .to_str()
+            .unwrap()
+    }
+
+    async fn personal_app_with_owner(prefix: &str) -> (Notecrumbs, Keys) {
+        let owner = Keys::generate();
+        let users = vec![IndexedUser {
+            name: None,
+            pubkey: owner.public_key().to_bytes(),
+        }];
+        (
+            test_app_with_users(Mode::Personal, prefix, users).await,
+            owner,
+        )
+    }
+
+    #[tokio::test]
+    async fn personal_permalink_serves_note_with_canonical() {
+        let (app, owner) = personal_app_with_owner("personal-permalink").await;
+        let event = sign_note(&owner, "Hello permalink world", NOON_JAN_1_2024);
+        ingest(&app, &event).await;
+        let path = stored_permalink(&app, &event, None);
+        assert!(
+            path.starts_with("/2024/01/01/hello-permalink-world-"),
+            "{path}"
+        );
+
+        let resp = serve_path(&app, &path).await.expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_string(resp).await;
+        let canonical = format!("https://example.com{path}");
+        assert!(
+            body.contains(&format!(r#"<link rel="canonical" href="{canonical}" />"#)),
+            "{body}"
+        );
+        assert!(body.contains(&format!(
+            r#"<meta property="og:url" content="{canonical}" />"#
+        )));
+        assert_eq!(stream_calls(&app).await, 0);
+    }
+
+    #[tokio::test]
+    async fn personal_permalink_wrong_slug_redirects() {
+        let (app, owner) = personal_app_with_owner("personal-permalink-301").await;
+        let event = sign_note(&owner, "Hello permalink world", NOON_JAN_1_2024);
+        ingest(&app, &event).await;
+        let path = stored_permalink(&app, &event, None);
+        let sid = permalink::short_id(event.id.as_bytes());
+
+        let resp = serve_path(&app, &format!("/2024/01/01/old-words-{sid}"))
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(location(&resp), path);
+
+        let resp = serve_path(&app, &format!("/2024/01/01/old-words-{sid}.png"))
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(location(&resp), format!("{path}.png"));
+    }
+
+    #[tokio::test]
+    async fn personal_permalink_unknown_or_prefixed_is_404() {
+        let (app, owner) = personal_app_with_owner("personal-permalink-404").await;
+        let event = sign_note(&owner, "Hello permalink world", NOON_JAN_1_2024);
+        ingest(&app, &event).await;
+        let path = stored_permalink(&app, &event, None);
+
+        for path in [
+            "/2024/01/01/hello-permalink-world-zzzzzz".to_string(),
+            "/2024/01/01/hello-permalink-world-000000".to_string(),
+            // personal mode has no prefixes: falls through to bech32 and 404s
+            format!("/jb55{path}"),
+        ] {
+            let resp = serve_path(&app, &path).await.expect("response");
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+        assert_eq!(stream_calls(&app).await, 0);
+    }
+
+    #[tokio::test]
+    async fn personal_permalink_non_ascii_slug_is_percent_encoded() {
+        let (app, owner) = personal_app_with_owner("personal-permalink-utf8").await;
+        let event = sign_note(&owner, "日本語のノート です", NOON_JAN_1_2024);
+        ingest(&app, &event).await;
+        let path = stored_permalink(&app, &event, None);
+        let encoded = permalink::encode_path(&path);
+        assert_ne!(path, encoded);
+
+        // Requests arrive encoded; the canonical goes out encoded.
+        let resp = serve_path(&app, &encoded).await.expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_string(resp).await;
+        assert!(body.contains(&format!(
+            r#"<link rel="canonical" href="https://example.com{encoded}" />"#
+        )));
+
+        // A wrong-words request redirects to the encoded canonical.
+        let sid = permalink::short_id(event.id.as_bytes());
+        let resp = serve_path(&app, &format!("/2024/01/01/x-{sid}"))
+            .await
+            .expect("response");
+        assert_eq!(location(&resp), encoded);
+    }
+
+    #[tokio::test]
+    async fn personal_owner_bech32_html_redirects_to_permalink() {
+        let (app, owner) = personal_app_with_owner("personal-bech32-301").await;
+        let event = sign_note(&owner, "Hello permalink world", NOON_JAN_1_2024);
+        ingest(&app, &event).await;
+        let path = stored_permalink(&app, &event, None);
+        let nevent = Nip19Event::new(event.id).to_bech32().unwrap();
+
+        let resp = serve_path(&app, &format!("/{nevent}"))
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::MOVED_PERMANENTLY);
+        assert_eq!(location(&resp), path);
+
+        // JSON stays on the bech32 URL.
+        let resp = serve_path(&app, &format!("/{nevent}.json"))
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Someone else's stored note renders where it is.
+        let other = sign_note(&Keys::generate(), "not the owner", NOON_JAN_1_2024);
+        ingest(&app, &other).await;
+        let other_nevent = Nip19Event::new(other.id).to_bech32().unwrap();
+        let resp = serve_path(&app, &format!("/{other_nevent}"))
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(stream_calls(&app).await, 0);
+    }
+
+    #[tokio::test]
+    async fn gateway_indexed_user_permalinks_and_canonicals() {
+        let jb55 = Keys::generate();
+        let users = vec![IndexedUser {
+            name: Some("jb55".to_string()),
+            pubkey: jb55.public_key().to_bytes(),
+        }];
+        let app = test_app_with_users(Mode::Gateway, "gateway-permalink", users).await;
+        let event = sign_note(&jb55, "Hello gateway world", NOON_JAN_1_2024);
+        ingest(&app, &event).await;
+        let path = stored_permalink(&app, &event, Some("jb55"));
+        assert!(
+            path.starts_with("/jb55/2024/01/01/hello-gateway-world-"),
+            "{path}"
+        );
+        let canonical_tag = format!(r#"<link rel="canonical" href="https://example.com{path}" />"#);
+
+        let resp = serve_path(&app, &path).await.expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(body_string(resp).await.contains(&canonical_tag));
+
+        // bech32 still renders in gateway mode, with the permalink canonical.
+        let nevent = Nip19Event::new(event.id).to_bech32().unwrap();
+        let resp = serve_path(&app, &format!("/{nevent}"))
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(body_string(resp).await.contains(&canonical_tag));
+
+        // Unknown prefixes and prefix-less paths are not permalinks here.
+        let unprefixed = path.trim_start_matches("/jb55").to_string();
+        for other in [format!("/bob{unprefixed}"), unprefixed] {
+            let resp = serve_path(&app, &other).await.expect("response");
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{other}");
+        }
+    }
+
+    #[tokio::test]
+    async fn canonical_url_for_non_indexed_author_is_relayless_note1() {
+        let app = test_app(Mode::Personal, "canonical-other").await;
+        let event = sign_note(&Keys::generate(), "someone else", NOON_JAN_1_2024);
+        ingest(&app, &event).await;
+        let txn = Transaction::new(&app.ndb).unwrap();
+        let note = app.ndb.get_note_by_id(&txn, event.id.as_bytes()).unwrap();
+        let note1 = event.id.to_bech32().unwrap();
+        assert_eq!(
+            html::canonical_url(&app, &note),
+            format!("https://example.com/{note1}")
+        );
+    }
+
+    #[tokio::test]
+    async fn canonical_url_for_addressable_is_relayless_naddr() {
+        let app = test_app(Mode::Personal, "canonical-naddr").await;
+        let author = Keys::generate();
+        let event = EventBuilder::long_form_text_note("body")
+            .tag(Tag::identifier("my-post"))
+            .sign_with_keys(&author)
+            .expect("sign article");
+        ingest(&app, &event).await;
+        let txn = Transaction::new(&app.ndb).unwrap();
+        let note = app.ndb.get_note_by_id(&txn, event.id.as_bytes()).unwrap();
+
+        let url = html::canonical_url(&app, &note);
+        let bech32 = url.strip_prefix("https://example.com/").expect(&url);
+        match Nip19::from_bech32(bech32).expect("valid bech32") {
+            Nip19::Coordinate(c) => {
+                assert!(c.relays.is_empty());
+                assert_eq!(c.coordinate.identifier, "my-post");
+            }
+            other => panic!("expected naddr, got {other:?}"),
+        }
     }
 }

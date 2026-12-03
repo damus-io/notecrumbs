@@ -13,20 +13,18 @@
 //! `prefix` is the indexed user's username in gateway mode and absent in
 //! personal mode.
 //!
-//! Everything here is pure: no I/O and no nostrdb queries. Resolving a parsed
-//! [`Permalink`] back to a note (the day's notes via [`utc_day_bounds`], then
-//! the id prefix via [`split_short_id`]) is the router's job.
+//! Building and parsing are pure. [`resolve`] maps a parsed [`Permalink`]
+//! back to a note with bounded nostrdb queries: the author's notes on that
+//! UTC day ([`utc_day_bounds`]) matched by id prefix ([`split_short_id`]), or
+//! the author's articles matched by slug.
 //!
 //! **Encoding.** Slugs keep Unicode letters and digits, so paths built here
 //! may contain non-ASCII characters. They are returned *unencoded*:
 //! percent-encoding happens at the HTML/header boundary, and
 //! [`parse_permalink`] takes the already **decoded** request path.
 
-// The routing card (headway:notecrumbs/gaze-duty-elevator) is the first
-// caller; until then most of this is only exercised by the tests below.
-#![allow(dead_code)]
-
-use nostrdb::Note;
+use nostrdb::{Filter, Ndb, Note, NoteKey, Transaction};
+use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
 
 /// Longest slug we emit, in bytes (cut at a char boundary).
 pub const MAX_SLUG_LEN: usize = 60;
@@ -42,6 +40,27 @@ const KIND_ARTICLE: u32 = 30023;
 
 const SECS_PER_DAY: u64 = 86_400;
 
+/// Most kind-1 notes one author is expected to post in a 3-day window.
+const DAY_QUERY_LIMIT: u64 = 1000;
+
+/// Most article versions scanned per author when matching a slug.
+const ARTICLE_QUERY_LIMIT: u64 = 500;
+
+/// Bytes percent-encoded in a path: controls, space and the characters that
+/// would end or change the meaning of a path or attribute. Non-ASCII is
+/// always encoded; `/` is kept.
+const PATH_ENCODE_SET: &AsciiSet = &CONTROLS
+    .add(b' ')
+    .add(b'"')
+    .add(b'#')
+    .add(b'%')
+    .add(b'<')
+    .add(b'>')
+    .add(b'?')
+    .add(b'`')
+    .add(b'{')
+    .add(b'}');
+
 /// A parsed permalink path. Borrows from the path it was parsed from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Permalink<'a> {
@@ -55,6 +74,24 @@ pub struct Permalink<'a> {
     pub slug: &'a str,
     /// The path ended in `.png`: serve the OG image instead of the page.
     pub png: bool,
+}
+
+impl Permalink<'_> {
+    /// The path this permalink was parsed from, without any `.png`. Compare
+    /// it with [`permalink_path`] to decide whether a request needs a 301.
+    pub fn path(&self) -> String {
+        let (y, m, d) = self.date;
+        match self.prefix {
+            Some(prefix) => format!("/{prefix}/{y:04}/{m:02}/{d:02}/{}", self.slug),
+            None => format!("/{y:04}/{m:02}/{d:02}/{}", self.slug),
+        }
+    }
+}
+
+/// Percent-encode an unencoded path from [`permalink_path`] for use in an
+/// `href`, `Location` header or `og:url`. Leaves `/` alone.
+pub fn encode_path(path: &str) -> String {
+    utf8_percent_encode(path, PATH_ENCODE_SET).to_string()
 }
 
 /// Slugify `s`: lowercase, keep Unicode alphanumerics, collapse every run of
@@ -308,6 +345,93 @@ pub fn utc_day_bounds(y: i32, m: u32, d: u32) -> Option<(u64, u64)> {
     let days = u64::try_from(days_from_civil(y, m, d)).ok()?;
     let start = days * SECS_PER_DAY;
     Some((start, start + SECS_PER_DAY))
+}
+
+/// What a permalink request resolves to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resolved {
+    /// The permalink is this note's canonical path.
+    Found(NoteKey),
+    /// The note exists but its canonical path differs (wrong slug words,
+    /// wrong date): 301 to this unencoded path (no `.png`).
+    Redirect(String),
+    NotFound,
+}
+
+/// Resolve `link` against `pubkey`'s notes in nostrdb.
+///
+/// A slug ending in a short id is tried as a kind-1 note first: the author's
+/// notes on that UTC day, then on the days either side (a timezone mistake
+/// gets a redirect). Anything not found that way is tried as a kind-30023
+/// slug, newest version first. Redirect paths keep `link.prefix`.
+pub fn resolve(ndb: &Ndb, txn: &Transaction, pubkey: &[u8; 32], link: &Permalink) -> Resolved {
+    let found = split_short_id(link.slug)
+        .and_then(|(_, short)| find_note_by_short_id(ndb, txn, pubkey, link.date, short))
+        .or_else(|| find_article_by_slug(ndb, txn, pubkey, link));
+
+    let Some((key, note)) = found else {
+        return Resolved::NotFound;
+    };
+    let Some(canonical) = permalink_path(&note, link.prefix) else {
+        return Resolved::NotFound;
+    };
+    if canonical == link.path() {
+        Resolved::Found(key)
+    } else {
+        Resolved::Redirect(canonical)
+    }
+}
+
+/// The author's kind-1 note whose id starts with `short`, posted on `date`
+/// or a day either side. A same-day match wins over a neighbouring one.
+fn find_note_by_short_id<'a>(
+    ndb: &Ndb,
+    txn: &'a Transaction,
+    pubkey: &[u8; 32],
+    date: (i32, u32, u32),
+    short: &str,
+) -> Option<(NoteKey, Note<'a>)> {
+    let (start, end) = utc_day_bounds(date.0, date.1, date.2)?;
+    let filter = Filter::new()
+        .authors([pubkey])
+        .kinds([u64::from(KIND_NOTE)])
+        .since(start.saturating_sub(SECS_PER_DAY))
+        .until(end + SECS_PER_DAY - 1) // ndb's `until` is inclusive
+        .limit(DAY_QUERY_LIMIT)
+        .build();
+    ndb.query(txn, &[filter], DAY_QUERY_LIMIT as i32)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| short_id(r.note.id()) == short)
+        .min_by_key(|r| !(start..end).contains(&r.note.created_at()))
+        .map(|r| (r.note_key, r.note))
+}
+
+/// The newest of the author's kind-30023 notes whose permalink slug is
+/// `link.slug`. Several `d` tags can slugify the same ("My Post" and
+/// "my_post"), and old versions of an edited article linger, so the newest
+/// `created_at` wins.
+fn find_article_by_slug<'a>(
+    ndb: &Ndb,
+    txn: &'a Transaction,
+    pubkey: &[u8; 32],
+    link: &Permalink,
+) -> Option<(NoteKey, Note<'a>)> {
+    let filter = Filter::new()
+        .authors([pubkey])
+        .kinds([u64::from(KIND_ARTICLE)])
+        .limit(ARTICLE_QUERY_LIMIT)
+        .build();
+    ndb.query(txn, &[filter], ARTICLE_QUERY_LIMIT as i32)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|r| {
+            permalink_path(&r.note, None)
+                .and_then(|path| path.rsplit('/').next().map(|s| s == link.slug))
+                .unwrap_or(false)
+        })
+        .max_by_key(|r| r.note.created_at())
+        .map(|r| (r.note_key, r.note))
 }
 
 #[cfg(test)]
@@ -675,5 +799,203 @@ mod tests {
         ] {
             assert_eq!(parse_permalink(path), None, "{path:?} should be rejected");
         }
+    }
+
+    // --- encode_path / Permalink::path ------------------------------------
+
+    #[test]
+    fn encode_path_keeps_slashes_and_encodes_non_ascii() {
+        assert_eq!(
+            encode_path("/jb55/2024/01/01/a-note-abc12f"),
+            "/jb55/2024/01/01/a-note-abc12f"
+        );
+        assert_eq!(
+            encode_path("/2024/01/01/ünï-abc12f"),
+            "/2024/01/01/%C3%BCn%C3%AF-abc12f"
+        );
+        let decoded = percent_encoding::percent_decode_str(&encode_path("/2024/01/01/日本-abc12f"))
+            .decode_utf8()
+            .unwrap()
+            .into_owned();
+        assert_eq!(decoded, "/2024/01/01/日本-abc12f");
+    }
+
+    #[test]
+    fn permalink_path_method_drops_png() {
+        let link = parse_permalink("/jb55/2024/02/29/x-abc12f.png").unwrap();
+        assert_eq!(link.path(), "/jb55/2024/02/29/x-abc12f");
+        let link = parse_permalink("/2024/02/29/x").unwrap();
+        assert_eq!(link.path(), "/2024/02/29/x");
+    }
+
+    // --- resolve -----------------------------------------------------------
+
+    fn temp_ndb(prefix: &str) -> Ndb {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time went backwards")
+            .as_nanos();
+        let dir = std::path::PathBuf::from("target/test-dbs").join(format!("{prefix}-{nanos}"));
+        std::fs::create_dir_all(&dir).expect("create test db dir");
+        Ndb::new(&dir.to_string_lossy(), &nostrdb::Config::new()).expect("open ndb")
+    }
+
+    /// Ingest `notes` and wait until nostrdb has stored all of them.
+    async fn ingest(ndb: &Ndb, notes: &[&Note<'_>]) {
+        let ids: Vec<[u8; 32]> = notes.iter().map(|n| *n.id()).collect();
+        let sub = ndb
+            .subscribe(&[Filter::new().ids(ids.iter()).build()])
+            .expect("subscribe");
+        for note in notes {
+            ndb.process_event(&note.json().expect("note json"))
+                .expect("ingest");
+        }
+        let mut seen = 0;
+        while seen < notes.len() {
+            let keys = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                ndb.wait_for_notes(sub, notes.len() as u32),
+            )
+            .await
+            .expect("notes ingested before timeout")
+            .expect("wait_for_notes");
+            seen += keys.len();
+        }
+    }
+
+    fn owner_pubkey(note: &Note) -> [u8; 32] {
+        *note.pubkey()
+    }
+
+    fn resolve_path(ndb: &Ndb, pk: &[u8; 32], path: &str) -> Resolved {
+        let txn = Transaction::new(ndb).expect("txn");
+        let link = parse_permalink(path).expect(path);
+        resolve(ndb, &txn, pk, &link)
+    }
+
+    #[tokio::test]
+    async fn resolve_kind1_found_redirect_and_not_found() {
+        let ndb = temp_ndb("permalink-kind1");
+        // Last second of the day: checks the inclusive `until` bound too.
+        let note = build_note(
+            1,
+            "A short note about nostr!",
+            JAN_1_2024 + SECS_PER_DAY - 1,
+            &[],
+        );
+        ingest(&ndb, &[&note]).await;
+        let pk = owner_pubkey(&note);
+        let key = {
+            let txn = Transaction::new(&ndb).unwrap();
+            let key = ndb.get_note_by_id(&txn, note.id()).unwrap().key().unwrap();
+            key
+        };
+        let sid = short_id(note.id());
+        let canonical = permalink_path(&note, None).unwrap();
+
+        assert_eq!(resolve_path(&ndb, &pk, &canonical), Resolved::Found(key));
+        // .png resolves the same note
+        assert_eq!(
+            resolve_path(&ndb, &pk, &format!("{canonical}.png")),
+            Resolved::Found(key)
+        );
+        // wrong slug words
+        assert_eq!(
+            resolve_path(&ndb, &pk, &format!("/2024/01/01/whatever-{sid}")),
+            Resolved::Redirect(canonical.clone())
+        );
+        // right id, neighbouring day (timezone slip)
+        assert_eq!(
+            resolve_path(
+                &ndb,
+                &pk,
+                &format!("/2024/01/02/a-short-note-about-nostr-{sid}")
+            ),
+            Resolved::Redirect(canonical.clone())
+        );
+        // two days off is out of range
+        assert_eq!(
+            resolve_path(
+                &ndb,
+                &pk,
+                &format!("/2024/01/03/a-short-note-about-nostr-{sid}")
+            ),
+            Resolved::NotFound
+        );
+        // wrong short id
+        let wrong = if sid == "000000" { "111111" } else { "000000" };
+        assert_eq!(
+            resolve_path(
+                &ndb,
+                &pk,
+                &format!("/2024/01/01/a-short-note-about-nostr-{wrong}")
+            ),
+            Resolved::NotFound
+        );
+        // someone else's pubkey
+        assert_eq!(
+            resolve_path(&ndb, &[9u8; 32], &canonical),
+            Resolved::NotFound
+        );
+        // a prefixed request redirects to the prefixed canonical
+        assert_eq!(
+            resolve_path(&ndb, &pk, &format!("/jb55/2024/01/01/x-{sid}")),
+            Resolved::Redirect(permalink_path(&note, Some("jb55")).unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_kind30023_by_d_tag_newest_version_wins() {
+        let ndb = temp_ndb("permalink-article");
+        let published = "1704153600"; // 2024-01-02
+        let original = build_note(
+            30023,
+            "first draft",
+            JAN_1_2024 + 2 * SECS_PER_DAY,
+            &[&["d", "My Post"], &["published_at", published]],
+        );
+        let edited = build_note(
+            30023,
+            "edited",
+            JAN_1_2024 + 10 * SECS_PER_DAY,
+            &[&["d", "My Post"], &["published_at", published]],
+        );
+        ingest(&ndb, &[&original, &edited]).await;
+        let pk = owner_pubkey(&edited);
+
+        let txn = Transaction::new(&ndb).unwrap();
+        let link = parse_permalink("/2024/01/02/my-post").unwrap();
+        let Resolved::Found(key) = resolve(&ndb, &txn, &pk, &link) else {
+            panic!("article should resolve");
+        };
+        let found = ndb.get_note_by_key(&txn, key).unwrap();
+        assert_eq!(found.content(), "edited");
+
+        // wrong date: redirect to the published_at date
+        let link = parse_permalink("/2024/03/01/my-post").unwrap();
+        assert_eq!(
+            resolve(&ndb, &txn, &pk, &link),
+            Resolved::Redirect("/2024/01/02/my-post".to_owned())
+        );
+        // unknown slug
+        let link = parse_permalink("/2024/01/02/other-post").unwrap();
+        assert_eq!(resolve(&ndb, &txn, &pk, &link), Resolved::NotFound);
+    }
+
+    #[tokio::test]
+    async fn resolve_article_slug_that_looks_like_a_short_id() {
+        // "decade" is six hex chars, so the kind-1 lookup runs first and
+        // must fall through to the article.
+        let ndb = temp_ndb("permalink-hexy-article");
+        let article = build_note(30023, "body", JAN_1_2024, &[&["d", "best of the decade"]]);
+        ingest(&ndb, &[&article]).await;
+        assert!(matches!(
+            resolve_path(
+                &ndb,
+                &owner_pubkey(&article),
+                "/2024/01/01/best-of-the-decade"
+            ),
+            Resolved::Found(_)
+        ));
     }
 }

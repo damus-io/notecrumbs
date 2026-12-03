@@ -1,3 +1,4 @@
+use nostr::nips::nip01::Coordinate;
 use nostr::nips::nip19::{Nip19, Nip19Coordinate, Nip19Event};
 use nostr_sdk::prelude::*;
 
@@ -48,6 +49,32 @@ pub fn bech32_with_relays(nip19: &Nip19, source_relays: &[RelayUrl]) -> Option<S
         // For other types (note, pubkey), just use original - they don't support relays
         _ => nip19.to_bech32().ok(),
     }
+}
+
+/// The relay-less NIP-19 address of a stored note: `naddr1…` (kind, author,
+/// `d` tag, no relays) for addressable kinds with a non-empty `d` tag, and
+/// `note1…` for everything else. Used for canonical URLs, which must not
+/// change with whichever relay a note happened to come from.
+pub fn relayless_nip19(note: &nostrdb::Note) -> Nip19 {
+    let kind = note.kind();
+    let d_tag = note.tags().iter().find_map(|tag| {
+        if tag.count() >= 2 && tag.get_str(0) == Some("d") {
+            tag.get_str(1)
+        } else {
+            None
+        }
+    });
+
+    if let (true, Some(d), Ok(pk)) = (
+        (30_000..40_000).contains(&kind),
+        d_tag.filter(|d| !d.is_empty()),
+        PublicKey::from_slice(note.pubkey()),
+    ) {
+        let coord = Coordinate::new(Kind::from(kind as u16), pk).identifier(d);
+        return Nip19::Coordinate(Nip19Coordinate::new(coord, []));
+    }
+
+    Nip19::EventId(EventId::from_byte_array(*note.id()))
 }
 
 #[cfg(test)]

@@ -1,6 +1,7 @@
 use crate::Error;
 use crate::{
     abbrev::{abbrev_str, abbreviate},
+    permalink,
     render::{
         NoteAndProfileRenderData, ProfileRenderData, HOME_FEED_LIMIT, PROFILE_FEED_RECENT_LIMIT,
     },
@@ -2146,7 +2147,14 @@ pub fn serve_profile_html(
 
     let base_url = app.config.base_url.clone();
     let bech32 = nip.to_bech32().unwrap_or_default();
-    let canonical_url = format!("{base_url}/{bech32}");
+    // npub, not the requested nprofile: canonicals carry no relay hints.
+    let npub = match nip {
+        Nip19::Pubkey(pk) => pk.to_bech32().ok(),
+        Nip19::Profile(p) => p.public_key.to_bech32().ok(),
+        _ => None,
+    }
+    .unwrap_or_else(|| bech32.clone());
+    let canonical_url = format!("{base_url}/{npub}");
 
     let fallback_image_url = format!("{base_url}/{bech32}.png");
     let og_image = if pfp_url_raw.is_empty() {
@@ -2223,7 +2231,7 @@ pub fn serve_profile_html(
 
     let page = format!(
         "<!DOCTYPE html>\n\
-<html lang=\"en\">\n  <head>\n    <meta charset=\"UTF-8\" />\n    <title>{page_title}</title>\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <meta name=\"description\" content=\"{og_description}\" />\n    <link rel=\"preload\" href=\"/fonts/PoetsenOne-Regular.ttf\" as=\"font\" type=\"font/ttf\" crossorigin />\n    <link rel=\"stylesheet\" href=\"/damus.css?v=9\" type=\"text/css\" />\n    <meta property=\"og:title\" content=\"{og_title}\" />\n    <meta property=\"og:description\" content=\"{og_description}\" />\n    <meta property=\"og:type\" content=\"profile\" />\n    <meta property=\"og:url\" content=\"{canonical_url}\" />\n    <meta property=\"og:image\" content=\"{og_image}\" />\n    <meta property=\"og:image:alt\" content=\"{og_image_alt}\" />\n    <meta property=\"og:image:height\" content=\"600\" />\n    <meta property=\"og:image:width\" content=\"1200\" />\n    <meta property=\"og:image:type\" content=\"image/png\" />\n    <meta property=\"og:site_name\" content=\"Damus\" />\n    <meta name=\"twitter:card\" content=\"summary_large_image\" />\n    <meta name=\"twitter:title\" content=\"{og_title}\" />\n    <meta name=\"twitter:description\" content=\"{og_description}\" />\n    <meta name=\"twitter:image\" content=\"{og_image}\" />\n    <meta name=\"theme-color\" content=\"#bd66ff\" />\n  </head>\n  {body}\n</html>\n",
+<html lang=\"en\">\n  <head>\n    <meta charset=\"UTF-8\" />\n    <title>{page_title}</title>\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <meta name=\"description\" content=\"{og_description}\" />\n    <link rel=\"canonical\" href=\"{canonical_url}\" />\n    <link rel=\"preload\" href=\"/fonts/PoetsenOne-Regular.ttf\" as=\"font\" type=\"font/ttf\" crossorigin />\n    <link rel=\"stylesheet\" href=\"/damus.css?v=9\" type=\"text/css\" />\n    <meta property=\"og:title\" content=\"{og_title}\" />\n    <meta property=\"og:description\" content=\"{og_description}\" />\n    <meta property=\"og:type\" content=\"profile\" />\n    <meta property=\"og:url\" content=\"{canonical_url}\" />\n    <meta property=\"og:image\" content=\"{og_image}\" />\n    <meta property=\"og:image:alt\" content=\"{og_image_alt}\" />\n    <meta property=\"og:image:height\" content=\"600\" />\n    <meta property=\"og:image:width\" content=\"1200\" />\n    <meta property=\"og:image:type\" content=\"image/png\" />\n    <meta property=\"og:site_name\" content=\"Damus\" />\n    <meta name=\"twitter:card\" content=\"summary_large_image\" />\n    <meta name=\"twitter:title\" content=\"{og_title}\" />\n    <meta name=\"twitter:description\" content=\"{og_description}\" />\n    <meta name=\"twitter:image\" content=\"{og_image}\" />\n    <meta name=\"theme-color\" content=\"#bd66ff\" />\n  </head>\n  {body}\n</html>\n",
         page_title = page_title_html,
         og_description = og_description_attr,
         og_image = og_image_attr,
@@ -2373,9 +2381,8 @@ fn build_feed_item_html(
     let quotes_html = build_embedded_quotes_html(&app.ndb, txn, &quote_refs);
     let stats_html = build_note_stats_html(&app.ndb, txn, note, true);
 
-    let note_bech32 = Nip19Event::new(EventId::from_byte_array(note.id().to_owned()))
-        .to_bech32()
-        .unwrap_or_default();
+    let note_href =
+        html_escape::encode_double_quoted_attribute(&canonical_url(app, note)).into_owned();
     let author_npub = PublicKey::from_slice(note.pubkey())
         .ok()
         .and_then(|pk| pk.to_bech32().ok())
@@ -2391,7 +2398,7 @@ fn build_feed_item_html(
               <a href="{base}/{npub}" class="damus-feed-author">{name}</a>
               {handle}
               <span class="damus-feed-dot">·</span>
-              <a href="{base}/{note_id}" class="damus-feed-time">{time}</a>
+              <a href="{note_href}" class="damus-feed-time">{time}</a>
             </div>
             <div class="damus-feed-content damus-note-body">{body}</div>
             {quotes}
@@ -2403,7 +2410,7 @@ fn build_feed_item_html(
         pfp = pfp_attr,
         name = display_name_html,
         handle = handle_html,
-        note_id = note_bech32,
+        note_href = note_href,
         time = time_html,
         body = note_body,
         quotes = quotes_html,
@@ -2504,6 +2511,26 @@ pub fn serve_home_feed(app: &Notecrumbs) -> Result<Response<Full<Bytes>>, Error>
         .body(Full::new(Bytes::from(page)))?)
 }
 
+/// The canonical URL of a stored note: its permalink when the author is an
+/// indexed user (and the kind has one), otherwise the relay-less
+/// `note1…`/`naddr1…`. Percent-encoded; still attribute-escape it for HTML.
+pub fn canonical_url(app: &Notecrumbs, note: &Note) -> String {
+    let base_url = &app.config.base_url;
+    let permalink = app
+        .config
+        .user_by_pubkey(note.pubkey())
+        .and_then(|user| permalink::permalink_path(note, user.name.as_deref()));
+    match permalink {
+        Some(path) => format!("{base_url}{}", permalink::encode_path(&path)),
+        None => {
+            let bech32 = crate::nip19::relayless_nip19(note)
+                .to_bech32()
+                .unwrap_or_default();
+            format!("{base_url}/{bech32}")
+        }
+    }
+}
+
 pub fn serve_note_html(
     app: &Notecrumbs,
     nip19: &Nip19,
@@ -2556,7 +2583,7 @@ pub fn serve_note_html(
         }
     };
     let base_url = app.config.base_url.clone();
-    let canonical_url = format!("{}/{}", base_url, note_bech32);
+    let canonical_url = canonical_url(app, &note);
     let fallback_image_url = format!("{}/{}.png", base_url, note_bech32);
 
     let mut display_title_raw = profile_name_raw.to_string();
@@ -2698,6 +2725,7 @@ pub fn serve_note_html(
     <title>{page_title}</title>
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="description" content="{og_description}" />
+    <link rel="canonical" href="{canonical_url}" />
     <link rel="preload" href="/fonts/PoetsenOne-Regular.ttf" as="font" type="font/ttf" crossorigin />
     <link rel="stylesheet" href="/damus.css?v=9" type="text/css" />
     <meta property="og:title" content="{og_title}" />

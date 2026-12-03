@@ -57,7 +57,8 @@ pub struct IndexedUser {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub mode: Mode,
-    /// Public origin used for canonical/OG URLs, exactly as configured.
+    /// Public origin used for canonical/OG URLs, with any trailing `/`
+    /// trimmed so `format!("{base_url}/…")` never doubles it.
     pub base_url: String,
     pub bind: SocketAddr,
     /// Directory nostrdb stores its data in.
@@ -162,6 +163,7 @@ impl Config {
             );
             DEFAULT_BASE_URL.to_string()
         });
+        let base_url = base_url.trim_end_matches('/').to_string();
 
         let relays: Vec<String> = cli
             .relays
@@ -184,9 +186,6 @@ impl Config {
     }
 }
 
-// The lookups below are consumed by the later index-mode cards (permalink
-// routing, sync, personal-mode fetch gating).
-#[allow(dead_code)]
 impl Config {
     /// Whether requests for unknown notes/profiles may trigger relay fetches.
     pub fn fetch_on_demand(&self) -> bool {
@@ -365,6 +364,12 @@ mod tests {
             cfg.relays,
             ["wss://a.example", "wss://b.example", "wss://c.example"]
         );
+    }
+
+    #[test]
+    fn base_url_trailing_slash_is_trimmed() {
+        let cfg = parse(&["notecrumbs", "--base-url", "https://jb55.com/"]).unwrap();
+        assert_eq!(cfg.base_url, "https://jb55.com");
     }
 
     #[test]

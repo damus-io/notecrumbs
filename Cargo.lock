@@ -2016,6 +2016,7 @@ dependencies = [
  "nostr",
  "nostr-sdk",
  "nostrdb",
+ "percent-encoding",
  "pulldown-cmark",
  "serde_json",
  "skia-safe",

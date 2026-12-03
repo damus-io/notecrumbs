@@ -41,6 +41,7 @@ mod sitemap;
 mod unknowns;
 
 use config::Config;
+use nostrdb_net::relay::sync::Session;
 use relay_pool::RelayPool;
 
 const FRONTEND_CSS: &str = include_str!("../assets/damus.css");
@@ -825,14 +826,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let relays: Vec<&str> = config.relays.iter().map(String::as_str).collect();
     let relay_pool = Arc::new(RelayPool::new(keys.clone(), &relays).await?);
     spawn_relay_pool_metrics_logger(relay_pool.clone());
-    // Idle until something subscribes; costs nothing in gateway mode.
-    relay_pool.spawn_ingest(ndb.clone());
-    index_sync::spawn(
-        ndb.clone(),
-        relay_pool.clone(),
-        config.users.clone(),
-        &config.relays,
-    );
+    // Index sync owns its own websockets (a nostrdb_net Session); without
+    // indexed users nothing is opened.
+    if !config.users.is_empty() {
+        index_sync::spawn(
+            ndb.clone(),
+            Session::new(ndb.clone()),
+            config.users.clone(),
+            &config.relays,
+        );
+    }
     let app = Notecrumbs::new(ndb, config, keys, relay_pool, timeout, prometheus_handle);
 
     // We start a loop to continuously accept incoming connections

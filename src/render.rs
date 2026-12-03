@@ -665,16 +665,7 @@ pub fn collect_note_unknowns(
     let note = note_rd.lookup(&txn, ndb).ok()?;
 
     let mut unknowns = crate::unknowns::UnknownIds::new();
-
-    // Collect from note content, author, reply chain, mentioned profiles/events
-    unknowns.collect_from_note(ndb, &txn, &note);
-
-    // Also collect from quote refs (q tags and inline nevent/naddr for embedded quotes)
-    let quote_refs = crate::html::collect_all_quote_refs(ndb, &txn, &note);
-    if !quote_refs.is_empty() {
-        debug!("found {} quote refs in note", quote_refs.len());
-        unknowns.collect_from_quote_refs(ndb, &txn, &quote_refs);
-    }
+    unknowns.collect_note_context(ndb, &txn, &note);
 
     debug!("collected {} total unknowns from note", unknowns.ids_len());
 
@@ -691,8 +682,6 @@ pub async fn fetch_unknowns(
     ndb: &Ndb,
     unknowns: crate::unknowns::UnknownIds,
 ) -> Result<()> {
-    use nostr_sdk::JsonUtil;
-
     // Collect relay hints before consuming unknowns
     let relay_hints = unknowns.relay_hints();
     let relay_targets: Vec<RelayUrl> = if relay_hints.is_empty() {
@@ -700,6 +689,17 @@ pub async fn fetch_unknowns(
     } else {
         relay_hints.into_iter().collect()
     };
+    fetch_unknowns_from(relay_pool, ndb, unknowns, relay_targets).await
+}
+
+/// [`fetch_unknowns`] on exactly `relay_targets`, ingesting what arrives.
+pub async fn fetch_unknowns_from(
+    relay_pool: &Arc<RelayPool>,
+    ndb: &Ndb,
+    unknowns: crate::unknowns::UnknownIds,
+    relay_targets: Vec<RelayUrl>,
+) -> Result<()> {
+    use nostr_sdk::JsonUtil;
 
     // Build and convert filters in one go (nostrdb::Filter is not Send)
     let nostr_filters: Vec<nostr::Filter> = {

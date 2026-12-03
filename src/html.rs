@@ -584,16 +584,27 @@ fn extract_quote_refs_from_tags(note: &Note) -> Vec<QuoteRef> {
             continue;
         }
 
-        let Some(value) = tag.get_str(1) else {
-            continue;
-        };
-        let trimmed = value.trim();
-
         // Optional relay hint in third element of q tag
         let tag_relay_hint: Option<RelayUrl> = tag
             .get_str(2)
             .filter(|s| !s.is_empty())
             .and_then(|s| RelayUrl::parse(s).ok());
+
+        // A hex event id (NIP-18's form): nostrdb stores 64-hex tag values
+        // as packed ids, which `get_str` doesn't return.
+        if let Some(id) = tag.get_id(1) {
+            quotes.push(QuoteRef::Event {
+                id: *id,
+                bech32: None,
+                relays: tag_relay_hint.into_iter().collect(),
+            });
+            continue;
+        }
+
+        let Some(value) = tag.get_str(1) else {
+            continue;
+        };
+        let trimmed = value.trim();
 
         // Try nevent/note bech32
         if trimmed.starts_with("nevent1") || trimmed.starts_with("note1") {

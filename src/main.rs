@@ -26,6 +26,7 @@ use nostrdb::{Config as NdbConfig, Filter, Ndb, NoteKey, Transaction};
 use std::time::Duration;
 
 mod abbrev;
+mod backfill;
 mod config;
 mod error;
 mod fonts;
@@ -827,8 +828,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let relay_pool = Arc::new(RelayPool::new(keys.clone(), &relays).await?);
     spawn_relay_pool_metrics_logger(relay_pool.clone());
     // Index sync owns its own websockets (a nostrdb_net Session); without
-    // indexed users nothing is opened.
+    // indexed users nothing is opened. Context backfill subscribes to ndb
+    // first, so it sees every note index sync brings in, and fetches
+    // parents, quotes and profiles through the relay pool in every mode.
     if !config.users.is_empty() {
+        backfill::spawn(ndb.clone(), relay_pool.clone(), config.users.clone());
         index_sync::spawn(
             ndb.clone(),
             Session::new(ndb.clone()),

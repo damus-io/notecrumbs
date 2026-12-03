@@ -68,6 +68,36 @@ impl UnknownIds {
         self.ids.entry(unknown_id).or_default();
     }
 
+    /// The ids collected so far.
+    #[cfg(test)]
+    pub fn ids(&self) -> impl Iterator<Item = &UnknownId> {
+        self.ids.keys()
+    }
+
+    /// Keep only the ids `keep` accepts.
+    pub fn retain(&mut self, mut keep: impl FnMut(&UnknownId) -> bool) {
+        self.ids.retain(|id, _| keep(id));
+    }
+
+    /// Split into collections of at most `max` ids each, every id keeping
+    /// its relay hints, so one fetch never sends a filter relays reject for
+    /// its size.
+    pub fn split(self, max: usize) -> Vec<UnknownIds> {
+        let max = max.max(1);
+        let mut out = Vec::new();
+        let mut current = UnknownIds::new();
+        for (id, relays) in self.ids {
+            if current.ids.len() == max {
+                out.push(std::mem::take(&mut current));
+            }
+            current.ids.insert(id, relays);
+        }
+        if !current.is_empty() {
+            out.push(current);
+        }
+        out
+    }
+
     /// Collect all relay hints from unknowns.
     pub fn relay_hints(&self) -> HashSet<RelayUrl> {
         self.ids
@@ -159,6 +189,15 @@ impl UnknownIds {
 
         // 3. Mentioned profiles and events from content blocks
         self.collect_from_blocks(ndb, txn, note);
+    }
+
+    /// Everything a note's page needs that isn't in ndb: what
+    /// [`Self::collect_from_note`] finds (author, reply chain, mentions),
+    /// plus its quotes (`q` tags and inline `nostr:` quote refs).
+    pub fn collect_note_context(&mut self, ndb: &Ndb, txn: &Transaction, note: &Note) {
+        self.collect_from_note(ndb, txn, note);
+        let quote_refs = crate::html::collect_all_quote_refs(ndb, txn, note);
+        self.collect_from_quote_refs(ndb, txn, &quote_refs);
     }
 
     /// Collect reply chain unknowns using nostrdb's NoteReply (NIP-10 compliant).
@@ -278,5 +317,25 @@ impl UnknownIds {
                 _ => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_caps_each_part_and_keeps_hints() {
+        let mut unknowns = UnknownIds::new();
+        let hint = RelayUrl::parse("wss://hint.example.com").unwrap();
+        for i in 0..5u8 {
+            unknowns
+                .ids
+                .insert(UnknownId::NoteId([i; 32]), [hint.clone()].into());
+        }
+        let parts = unknowns.split(2);
+        let sizes: Vec<usize> = parts.iter().map(UnknownIds::ids_len).collect();
+        assert_eq!(sizes, vec![2, 2, 1]);
+        assert!(parts.iter().all(|p| p.relay_hints().contains(&hint)));
     }
 }

@@ -284,20 +284,26 @@ fn query_bench() {
     let users = &db.users;
     let heavy = users[0].pubkey;
 
-    // --- index_sync::stored_relay_lists: one query per indexed user --------
+    // --- index_sync::newest_relay_list: one query per indexed user --------
     // authors=[pk] kinds=[10002] limit 1 → author_kinds (one seek per call)
     for n in [1000, 2500, 5000].into_iter().filter(|&n| n <= users.len()) {
+        let txn = Transaction::new(ndb).unwrap();
         let start = Instant::now();
-        let lists = index_sync::stored_relay_lists(ndb, &users[..n]);
+        let found = users[..n]
+            .iter()
+            .filter_map(|u| index_sync::newest_relay_list(ndb, &txn, &u.pubkey))
+            .map(|list| index_sync::sync_relay_urls(&list).count())
+            .filter(|&relays| relays > 0)
+            .count();
         let total = start.elapsed();
         println!(
             "{:<46} plan={:<13} calls={n:<6} rows={:<7} total={total:>9.2?} per-user={:>8.2?}",
-            "stored_relay_lists (startup)",
+            "newest_relay_list + sync_relay_urls (startup)",
             "author_kinds",
-            lists.len(),
+            found,
             total / n as u32,
         );
-        assert_eq!(lists.len(), n, "every user has a relay list");
+        assert_eq!(found, n, "every user has a relay list");
     }
 
     // --- index_sync::run relay-list watch: matched against every note ------

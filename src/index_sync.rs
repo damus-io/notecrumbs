@@ -43,9 +43,10 @@
 use crate::config::IndexedUser;
 use crate::relay_req::{self, RelayBackoff};
 use nostr::prelude::RelayUrl;
+use nostr_sdk::async_utility::futures_util::StreamExt;
 use nostrdb::{Filter, Ndb, Note, Transaction};
 use nostrdb_net::relay::sync::Session;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Instant;
@@ -213,7 +214,8 @@ impl IndexSubs for SessionSubs {
     }
 }
 
-/// One NIP-65 `r` tag: `["r", url]` or `["r", url, marker]`.
+/// One NIP-65 `r` tag, borrowed from its note: `["r", url]` or
+/// `["r", url, marker]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RelayTag<'a> {
     pub url: &'a str,
@@ -221,54 +223,24 @@ pub struct RelayTag<'a> {
     pub marker: Option<&'a str>,
 }
 
-/// A user's NIP-65 relay list, split by marker.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct RelayList {
-    /// Where they read: other people's mentions of them.
-    pub read: Vec<RelayUrl>,
-    /// Where they write: their own events.
-    pub write: Vec<RelayUrl>,
-}
-
-/// The newest relay list a user has in nostrdb, reduced to the relays the
-/// sync follows.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoredRelayList {
-    /// `created_at` of the kind 10002 it came from, so only a newer one
-    /// replaces it.
-    pub created_at: u64,
-    /// [`RelayList::sync_relays`] of that list.
-    pub relays: Vec<RelayUrl>,
-}
-
-/// Split NIP-65 `r` tags into read and write relays. A marker-less tag (or
-/// one with an unknown marker) counts as both; invalid URLs are dropped and
-/// duplicates collapsed, keeping first order.
-pub fn parse_relay_list<'a>(tags: impl IntoIterator<Item = RelayTag<'a>>) -> RelayList {
-    let mut read = Vec::new();
-    let mut write = Vec::new();
-    for RelayTag { url, marker } in tags {
-        let Ok(relay) = RelayUrl::parse(url.trim()) else {
-            continue;
-        };
-        let (is_read, is_write) = match marker {
-            Some("read") => (true, false),
-            Some("write") => (false, true),
-            _ => (true, true),
-        };
-        if is_read && !read.contains(&relay) {
-            read.push(relay.clone());
-        }
-        if is_write && !write.contains(&relay) {
-            write.push(relay);
-        }
+impl RelayTag<'_> {
+    /// Whether the user writes here (their own events live here). A
+    /// marker-less tag, or one with an unknown marker, counts as both read
+    /// and write.
+    pub fn is_write(&self) -> bool {
+        self.marker != Some("read")
     }
-    RelayList { read, write }
+
+    /// Whether the user reads here (other people's mentions of them).
+    pub fn is_read(&self) -> bool {
+        self.marker != Some("write")
+    }
 }
 
-/// The relay list of a kind 10002 note.
-pub fn relays_from_10002(note: &Note) -> RelayList {
-    parse_relay_list(note.tags().iter().filter_map(|tag| {
+/// The `r` tags of a kind 10002 note, read in place: each `url` and
+/// `marker` borrows the note's own bytes.
+pub fn relay_tags<'a>(note: &Note<'a>) -> impl Iterator<Item = RelayTag<'a>> + Clone + 'a {
+    note.tags().iter().filter_map(|tag| {
         if tag.count() < 2 || tag.get_str(0) != Some("r") {
             return None;
         }
@@ -276,57 +248,62 @@ pub fn relays_from_10002(note: &Note) -> RelayList {
             url: tag.get_str(1)?,
             marker: tag.get_str(2),
         })
-    }))
+    })
 }
 
-impl RelayList {
-    /// The relays this user contributes to the sync: write relays first
-    /// (where their own events live), then read relays, capped at
-    /// [`MAX_RELAYS_PER_USER`].
-    pub fn sync_relays(self) -> Vec<RelayUrl> {
-        let mut out: Vec<RelayUrl> = Vec::new();
-        for relay in self.write.into_iter().chain(self.read) {
-            if out.len() == MAX_RELAYS_PER_USER {
-                break;
+/// The relay URLs a user's list contributes to the sync, still borrowed:
+/// write relays first (where their own events live), then read-only ones,
+/// each once, capped at [`MAX_RELAYS_PER_USER`].
+///
+/// Walks `tags` twice rather than collecting them. Anything that isn't a
+/// `ws://`/`wss://` URL is skipped here so it can't take a slot; the full
+/// parse happens in [`claim`], only for relays not yet subscribed.
+/// Duplicates are matched on the trimmed string, so a URL spelled two ways
+/// (`wss://a/` and `wss://a`) can take two slots and is then collapsed by
+/// [`claim`].
+pub fn select_sync_relays<'a>(
+    tags: impl Iterator<Item = RelayTag<'a>> + Clone,
+) -> impl Iterator<Item = &'a str> {
+    let writes = tags.clone().filter(RelayTag::is_write);
+    let read_only = tags.filter(|tag| tag.is_read() && !tag.is_write());
+    let mut taken: [&str; MAX_RELAYS_PER_USER] = [""; MAX_RELAYS_PER_USER];
+    let mut len = 0;
+    writes
+        .chain(read_only)
+        .map(|tag| tag.url.trim())
+        .filter(|url| url.starts_with("wss://") || url.starts_with("ws://"))
+        .filter(move |url| {
+            if len == MAX_RELAYS_PER_USER || taken[..len].contains(url) {
+                return false;
             }
-            if !out.contains(&relay) {
-                out.push(relay);
-            }
-        }
-        out
-    }
+            taken[len] = url;
+            len += 1;
+            true
+        })
+        .take(MAX_RELAYS_PER_USER)
 }
 
-/// The newest relay list each user has in nostrdb.
-pub(crate) fn stored_relay_lists(
+/// [`select_sync_relays`] of a kind 10002 note.
+pub fn sync_relay_urls<'a>(note: &Note<'a>) -> impl Iterator<Item = &'a str> + 'a {
+    select_sync_relays(relay_tags(note))
+}
+
+/// `pubkey`'s newest kind 10002 in nostrdb, read in place within `txn`:
+/// one `authors=[pubkey] kinds=[10002] limit 1` lookup. (Not
+/// `nostrdb_net::query_replaceable`: it groups by `d` tag, which a 10002
+/// doesn't have.)
+pub fn newest_relay_list<'a>(
     ndb: &Ndb,
-    users: &[IndexedUser],
-) -> HashMap<[u8; 32], StoredRelayList> {
-    let mut lists = HashMap::new();
-    let Ok(txn) = Transaction::new(ndb) else {
-        warn!("index sync: could not open a transaction to read relay lists");
-        return lists;
-    };
-    for user in users {
-        let filter = nostrdb::Filter::new()
-            .authors([&user.pubkey])
-            .kinds([RELAY_LIST_KIND as u64])
-            .limit(1)
-            .build();
-        let Ok(results) = ndb.query(&txn, &[filter], 1) else {
-            continue;
-        };
-        if let Some(result) = results.first() {
-            lists.insert(
-                user.pubkey,
-                StoredRelayList {
-                    created_at: result.note.created_at(),
-                    relays: relays_from_10002(&result.note).sync_relays(),
-                },
-            );
-        }
-    }
-    lists
+    txn: &'a Transaction,
+    pubkey: &[u8; 32],
+) -> Option<Note<'a>> {
+    let filter = Filter::new()
+        .authors([pubkey])
+        .kinds([RELAY_LIST_KIND as u64])
+        .limit(1)
+        .build();
+    let results = ndb.query(txn, &[filter], 1).ok()?;
+    results.into_iter().next().map(|result| result.note)
 }
 
 /// Start realtime sync for `users` on `subs` (normally a [`Session`] over
@@ -341,45 +318,39 @@ pub fn spawn<S: IndexSubs>(
     if users.is_empty() {
         return None;
     }
-    let configured: Vec<RelayUrl> = relays
-        .iter()
-        .filter_map(|r| RelayUrl::parse(r).ok())
-        .collect();
-    Some(tokio::spawn(run(ndb, Arc::new(subs), users, configured)))
+    Some(tokio::spawn(run(
+        ndb,
+        Arc::new(subs),
+        users,
+        relays.to_vec(),
+    )))
 }
-
-/// Relays from `candidates` not yet in `subscribed`, in order, deduped.
-fn fresh_relays(
-    subscribed: &HashSet<RelayUrl>,
-    candidates: impl IntoIterator<Item = RelayUrl>,
-) -> Vec<RelayUrl> {
-    let mut fresh = Vec::new();
-    for relay in candidates {
-        if !subscribed.contains(&relay) && !fresh.contains(&relay) {
-            fresh.push(relay);
-        }
+/// Claim `url` for the sync: if it is a valid relay URL not yet in
+/// `subscribed` (keyed without a trailing slash), record it there and return
+/// it parsed, to hand to the [`Session`]. This is the one place a relay
+/// list's URL becomes an owned [`RelayUrl`]; one already subscribed is
+/// skipped before it is parsed.
+fn claim(subscribed: &mut HashSet<String>, url: &str) -> Option<RelayUrl> {
+    let url = url.trim();
+    if subscribed.contains(url.trim_end_matches('/')) {
+        return None;
     }
-    fresh
+    let relay = RelayUrl::parse(url).ok()?;
+    subscribed
+        .insert(relay.as_str_without_trailing_slash().to_owned())
+        .then_some(relay)
 }
 
 /// Declare every chunk's subscription (live from `since`, plus its history)
-/// on `relays` and record them as subscribed.
-fn subscribe_on(
-    subs: &impl IndexSubs,
-    users: &[IndexedUser],
-    since: u64,
-    relays: Vec<RelayUrl>,
-    subscribed: &mut HashSet<RelayUrl>,
-) {
+/// on `relays`.
+fn subscribe_on(subs: &impl IndexSubs, users: &[IndexedUser], since: u64, relays: &[RelayUrl]) {
     for relay in relays {
         let live = index_filters(users, since);
         let history = history_filters(users, since);
         for (chunk, (live, history)) in live.into_iter().zip(history).enumerate() {
-            subs.declare(subscription_id(chunk), &relay, live, history);
+            subs.declare(subscription_id(chunk), relay, live, history);
         }
-        subscribed.insert(relay);
     }
-    metrics::gauge!("notecrumbs_index_relays", subscribed.len() as f64);
 }
 
 /// Run a round's `REQ` fallback on `relays`, then wait for the Session's
@@ -423,7 +394,7 @@ async fn run<S: IndexSubs>(
     ndb: Ndb,
     subs: Arc<S>,
     users: Vec<IndexedUser>,
-    configured: Vec<RelayUrl>,
+    configured: Vec<String>,
 ) {
     let since = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -443,17 +414,29 @@ async fn run<S: IndexSubs>(
         }
     };
 
-    let mut lists = stored_relay_lists(&ndb, &users);
-    let mut subscribed = HashSet::new();
-    let initial = fresh_relays(
-        &subscribed,
-        configured.into_iter().chain(
-            lists
-                .values()
-                .flat_map(|stored| stored.relays.iter().cloned()),
-        ),
-    );
-    subscribe_on(&*subs, &users, since, initial.clone(), &mut subscribed);
+    // The relays we have subscribed: the sync's own state. Relay lists stay
+    // in nostrdb and are read in place whenever they're needed.
+    let mut subscribed: HashSet<String> = HashSet::new();
+    let mut initial: Vec<RelayUrl> = configured
+        .iter()
+        .filter_map(|url| claim(&mut subscribed, url))
+        .collect();
+    let mut users_with_relay_lists = 0;
+    match Transaction::new(&ndb) {
+        Ok(txn) => {
+            for user in &users {
+                let Some(list) = newest_relay_list(&ndb, &txn, &user.pubkey) else {
+                    continue;
+                };
+                users_with_relay_lists += 1;
+                initial
+                    .extend(sync_relay_urls(&list).filter_map(|url| claim(&mut subscribed, url)));
+            }
+        }
+        Err(err) => warn!("index sync: could not open a transaction to read relay lists: {err}"),
+    }
+    subscribe_on(&*subs, &users, since, &initial);
+    metrics::gauge!("notecrumbs_index_relays", subscribed.len() as f64);
     backfill_round(&subs, &ndb, "startup", &users, since, initial);
 
     metrics::gauge!("notecrumbs_index_users", users.len() as f64);
@@ -461,7 +444,7 @@ async fn run<S: IndexSubs>(
         users = users.len(),
         relays = subscribed.len(),
         subscriptions_per_relay = users.len().div_ceil(PUBKEYS_PER_FILTER),
-        users_with_relay_lists = lists.len(),
+        users_with_relay_lists,
         "index sync: live"
     );
 
@@ -470,44 +453,37 @@ async fn run<S: IndexSubs>(
         std::future::pending::<()>().await;
         return;
     };
+    // One stream for the watch's whole life: `Ndb::wait_for_notes` would
+    // unsubscribe after the first batch, so every update after it was missed.
+    let mut watch = watch.stream(&ndb).notes_per_await(64);
     loop {
-        let keys = match ndb.wait_for_notes(watch, 64).await {
-            Ok(keys) => keys,
-            Err(err) => {
-                error!("index sync: relay list watch ended: {err}");
-                std::future::pending::<()>().await;
-                return;
-            }
+        let Some(keys) = watch.next().await else {
+            error!("index sync: relay list watch ended");
+            std::future::pending::<()>().await;
+            return;
         };
 
-        let mut candidates = Vec::new();
+        let mut fresh = Vec::new();
         if let Ok(txn) = Transaction::new(&ndb) {
             for key in keys {
                 let Ok(note) = ndb.get_note_by_key(&txn, key) else {
                     continue;
                 };
-                let newer = lists
-                    .get(note.pubkey())
-                    .is_none_or(|stored| note.created_at() > stored.created_at);
-                if !newer {
+                // Only the author's newest list counts. If a newer revision
+                // is already stored, this one is stale: it names relays they
+                // have since dropped.
+                let newest = newest_relay_list(&ndb, &txn, note.pubkey());
+                if newest.and_then(|newest| newest.key()) != Some(key) {
                     continue;
                 }
-                let relays = relays_from_10002(&note).sync_relays();
-                candidates.extend(relays.iter().cloned());
-                lists.insert(
-                    *note.pubkey(),
-                    StoredRelayList {
-                        created_at: note.created_at(),
-                        relays,
-                    },
-                );
+                fresh.extend(sync_relay_urls(&note).filter_map(|url| claim(&mut subscribed, url)));
             }
         }
 
-        let fresh = fresh_relays(&subscribed, candidates);
         if !fresh.is_empty() {
             info!(new_relays = fresh.len(), "index sync: relay list update");
-            subscribe_on(&*subs, &users, since, fresh.clone(), &mut subscribed);
+            subscribe_on(&*subs, &users, since, &fresh);
+            metrics::gauge!("notecrumbs_index_relays", subscribed.len() as f64);
             backfill_round(&subs, &ndb, "relay list update", &users, since, fresh);
         }
     }
@@ -698,59 +674,89 @@ mod tests {
         assert!(!authored.matches(&note(2)) && !interactions.matches(&note(2)));
     }
 
-    fn urls(relays: &[RelayUrl]) -> Vec<String> {
-        relays.iter().map(|r| r.to_string()).collect()
+    fn tag<'a>(url: &'a str, marker: Option<&'a str>) -> RelayTag<'a> {
+        RelayTag { url, marker }
     }
 
     #[test]
-    fn parse_relay_list_markers() {
-        let tag = |url, marker| RelayTag { url, marker };
-        let list = parse_relay_list([
-            tag("wss://both.example.com", None),
+    fn relay_tag_markers() {
+        let both = tag("wss://a.example.com", None);
+        assert!(both.is_read() && both.is_write(), "marker-less: both");
+        let read = tag("wss://a.example.com", Some("read"));
+        assert!(read.is_read() && !read.is_write());
+        let write = tag("wss://a.example.com", Some("write"));
+        assert!(!write.is_read() && write.is_write());
+        let odd = tag("wss://a.example.com", Some("sometimes"));
+        assert!(odd.is_read() && odd.is_write(), "unknown marker: both");
+    }
+
+    #[test]
+    fn select_sync_relays_write_first_once_each() {
+        let tags = [
             tag("wss://read.example.com", Some("read")),
+            tag("wss://both.example.com", None),
             tag("wss://write.example.com", Some("write")),
             tag("wss://odd.example.com", Some("sometimes")),
             tag("not a url", None),
             tag("https://web.example.com", None),
-            tag("wss://both.example.com", None),
-        ]);
+            tag(" wss://both.example.com ", None),
+            tag("wss://read.example.com", Some("read")),
+        ];
+        let selected: Vec<&str> = select_sync_relays(tags.into_iter()).collect();
         assert_eq!(
-            urls(&list.read),
-            vec![
-                "wss://both.example.com",
-                "wss://read.example.com",
-                "wss://odd.example.com"
-            ]
-        );
-        assert_eq!(
-            urls(&list.write),
+            selected,
             vec![
                 "wss://both.example.com",
                 "wss://write.example.com",
-                "wss://odd.example.com"
+                "wss://odd.example.com",
+                "wss://read.example.com",
             ]
         );
     }
 
     #[test]
-    fn sync_relays_prefers_write_and_caps() {
-        let relay = |i: usize| RelayUrl::parse(&format!("wss://r{i}.example.com")).unwrap();
-        let write: Vec<RelayUrl> = (0..3).map(relay).collect();
-        let read: Vec<RelayUrl> = (2..20).map(relay).collect();
-        let out = RelayList { read, write }.sync_relays();
-        assert_eq!(out.len(), MAX_RELAYS_PER_USER);
-        assert_eq!(out[..3], (0..3).map(relay).collect::<Vec<_>>()[..]);
-        let unique: HashSet<_> = out.iter().collect();
-        assert_eq!(unique.len(), out.len());
+    fn select_sync_relays_caps_with_write_relays_kept() {
+        let urls: Vec<String> = (0..20).map(|i| format!("wss://r{i}.example.com")).collect();
+        // Reads first in the list, writes last: the writes still win slots.
+        let mut tags: Vec<RelayTag> = urls[3..].iter().map(|url| tag(url, Some("read"))).collect();
+        tags.push(tag("bogus", Some("write")));
+        tags.extend(urls[..3].iter().map(|url| tag(url, Some("write"))));
+        let selected: Vec<&str> = select_sync_relays(tags.into_iter()).collect();
+        assert_eq!(selected.len(), MAX_RELAYS_PER_USER);
+        assert_eq!(
+            selected[..3],
+            [
+                "wss://r0.example.com",
+                "wss://r1.example.com",
+                "wss://r2.example.com"
+            ]
+        );
+        assert_eq!(selected[3], "wss://r3.example.com");
     }
 
     #[test]
-    fn fresh_relays_skips_subscribed_and_dupes() {
-        let a = RelayUrl::parse("wss://a.example.com").unwrap();
-        let b = RelayUrl::parse("wss://b.example.com").unwrap();
-        let subscribed: HashSet<RelayUrl> = [a.clone()].into_iter().collect();
-        let fresh = fresh_relays(&subscribed, [a, b.clone(), b.clone()]);
-        assert_eq!(fresh, vec![b]);
+    fn claim_parses_only_new_valid_relays() {
+        let mut subscribed = HashSet::new();
+        let a = claim(&mut subscribed, "wss://a.example.com").expect("new relay");
+        assert_eq!(a.as_str_without_trailing_slash(), "wss://a.example.com");
+        assert_eq!(
+            claim(&mut subscribed, "wss://a.example.com"),
+            None,
+            "already subscribed"
+        );
+        assert_eq!(
+            claim(&mut subscribed, "wss://a.example.com/"),
+            None,
+            "same relay, trailing slash"
+        );
+        assert_eq!(
+            claim(&mut subscribed, "wss://A.example.com"),
+            None,
+            "same relay, host case"
+        );
+        assert_eq!(claim(&mut subscribed, "wss://"), None, "invalid");
+        assert!(claim(&mut subscribed, "wss://b.example.com").is_some());
+        assert_eq!(subscribed.len(), 2);
     }
 
     fn temp_ndb(prefix: &str) -> Ndb {
@@ -763,34 +769,31 @@ mod tests {
         Ndb::new(&dir.to_string_lossy(), &nostrdb::Config::new()).expect("open ndb")
     }
 
+    fn relay_list_event(keys: &Keys, created_at: u64, tags: &[&[&str]]) -> nostr::Event {
+        EventBuilder::new(Kind::RelayList, "")
+            .tags(
+                tags.iter()
+                    .map(|t| Tag::parse(t.iter().copied()).expect("tag")),
+            )
+            .custom_created_at(Timestamp::from(created_at))
+            .sign_with_keys(keys)
+            .expect("sign")
+    }
+
     #[tokio::test]
-    async fn stored_relay_lists_reads_newest_10002_from_ndb() {
+    async fn newest_relay_list_reads_newest_10002_in_place() {
         let ndb = temp_ndb("index-sync-10002");
         let keys = Keys::generate();
-        let relay_list = |created_at: u64, tags: Vec<Tag>| {
-            EventBuilder::new(Kind::RelayList, "")
-                .tags(tags)
-                .custom_created_at(Timestamp::from(created_at))
-                .sign_with_keys(&keys)
-                .expect("sign")
-        };
-        let r = |url: &str, marker: Option<&str>| {
-            let mut parts = vec!["r".to_string(), url.to_string()];
-            if let Some(m) = marker {
-                parts.push(m.to_string());
-            }
-            Tag::parse(parts).expect("tag")
-        };
-        let old = relay_list(1_700_000_000, vec![r("wss://old.example.com", None)]);
-        let new = relay_list(
+        let old = relay_list_event(&keys, 1_700_000_000, &[&["r", "wss://old.example.com"]]);
+        let new = relay_list_event(
+            &keys,
             1_700_000_100,
-            vec![
-                r("wss://w.example.com", Some("write")),
-                r("wss://r.example.com", Some("read")),
-                r("bogus", None),
+            &[
+                &["r", "wss://r.example.com", "read"],
+                &["r", "wss://w.example.com", "write"],
+                &["r", "bogus"],
             ],
         );
-
         let ids = [old.id.to_bytes(), new.id.to_bytes()];
         let sub = ndb
             .subscribe(&[nostrdb::Filter::new().ids(ids.iter()).build()])
@@ -798,49 +801,34 @@ mod tests {
         for ev in [&old, &new] {
             ndb.process_event(&ev.as_json()).expect("ingest");
         }
-        let mut seen = 0;
-        while seen < 2 {
-            let got = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                ndb.wait_for_notes(sub, 2),
-            )
-            .await
-            .expect("ingested before timeout")
-            .expect("wait_for_notes");
-            seen += got.len();
-        }
-
-        let u = IndexedUser {
-            name: None,
-            pubkey: keys.public_key().to_bytes(),
-        };
-        let lists = stored_relay_lists(&ndb, std::slice::from_ref(&u));
-        let stored = lists.get(&u.pubkey).expect("relay list found");
-        assert_eq!(stored.created_at, 1_700_000_100);
-        assert_eq!(
-            urls(&stored.relays),
-            vec!["wss://w.example.com", "wss://r.example.com"]
-        );
+        wait_for(&ndb, sub, 2).await;
 
         let txn = Transaction::new(&ndb).expect("txn");
-        let note = ndb.get_note_by_id(&txn, &new.id.to_bytes()).expect("note");
-        let list = relays_from_10002(&note);
-        assert_eq!(urls(&list.read), vec!["wss://r.example.com"]);
-        assert_eq!(urls(&list.write), vec!["wss://w.example.com"]);
+        let list =
+            newest_relay_list(&ndb, &txn, &keys.public_key().to_bytes()).expect("relay list found");
+        assert_eq!(list.created_at(), 1_700_000_100);
+        assert_eq!(list.id(), &new.id.to_bytes());
+        assert_eq!(
+            relay_tags(&list).collect::<Vec<_>>(),
+            vec![
+                tag("wss://r.example.com", Some("read")),
+                tag("wss://w.example.com", Some("write")),
+                tag("bogus", None),
+            ]
+        );
+        assert_eq!(
+            sync_relay_urls(&list).collect::<Vec<_>>(),
+            vec!["wss://w.example.com", "wss://r.example.com"]
+        );
+        assert!(newest_relay_list(&ndb, &txn, &Keys::generate().public_key().to_bytes()).is_none());
     }
 
+    /// Wait until `n` notes on `sub` have committed. (Not a loop over
+    /// `Ndb::wait_for_notes`: it unsubscribes after one batch.)
     async fn wait_for(ndb: &Ndb, sub: nostrdb::Subscription, n: usize) {
-        let mut seen = 0;
-        while seen < n {
-            let got = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                ndb.wait_for_notes(sub, n as u32),
-            )
+        ndb.wait_for_all_notes_within(sub, n as u32, std::time::Duration::from_secs(5))
             .await
-            .expect("ingested before timeout")
-            .expect("wait_for_notes");
-            seen += got.len();
-        }
+            .expect("ingested before timeout");
     }
 
     /// Records every `declare` call as `(id, relay)`, and counts `settled`
@@ -927,14 +915,15 @@ mod tests {
             )]
         );
 
-        let list = EventBuilder::new(Kind::RelayList, "")
-            .tags([
-                Tag::parse(["r", "wss://configured.example.com"]).unwrap(),
-                Tag::parse(["r", "wss://w.example.com", "write"]).unwrap(),
-                Tag::parse(["r", "wss://r.example.com", "read"]).unwrap(),
-            ])
-            .sign_with_keys(&keys)
-            .expect("sign");
+        let list = relay_list_event(
+            &keys,
+            1_700_000_100,
+            &[
+                &["r", "wss://configured.example.com/"],
+                &["r", "wss://w.example.com", "write"],
+                &["r", "wss://r.example.com", "read"],
+            ],
+        );
         ndb.process_event(&list.as_json()).expect("ingest");
 
         while subs.relays().len() < 3 {
@@ -966,6 +955,27 @@ mod tests {
                 "wss://w.example.com"
             ]
         );
+
+        // An older revision arriving late is stale: its relay is never
+        // subscribed. A newer one after it is, which also shows the stale
+        // one was already passed over.
+        let stale = relay_list_event(&keys, 1_700_000_000, &[&["r", "wss://stale.example.com"]]);
+        ndb.process_event(&stale.as_json()).expect("ingest");
+        let newer = relay_list_event(&keys, 1_700_000_200, &[&["r", "wss://later.example.com"]]);
+        ndb.process_event(&newer.as_json()).expect("ingest");
+        while !subs.relays().contains("wss://later.example.com") {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "newer relay list's relay never subscribed"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            !subs.relays().contains("wss://stale.example.com"),
+            "stale revision's relay subscribed: {:?}",
+            subs.relays()
+        );
+        assert_eq!(subs.declared.lock().unwrap().len(), 4);
         handle.abort();
     }
 

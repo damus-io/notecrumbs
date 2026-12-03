@@ -85,12 +85,12 @@ fn blocktype_name(blocktype: &BlockType) -> &'static str {
 }
 
 #[derive(Default)]
-struct ArticleMetadata {
-    title: Option<String>,
-    image: Option<String>,
-    summary: Option<String>,
-    published_at: Option<u64>,
-    topics: Vec<String>,
+pub(crate) struct ArticleMetadata {
+    pub(crate) title: Option<String>,
+    pub(crate) image: Option<String>,
+    pub(crate) summary: Option<String>,
+    pub(crate) published_at: Option<u64>,
+    pub(crate) topics: Vec<String>,
 }
 
 /// Metadata extracted from NIP-84 highlight events (kind:9802).
@@ -120,7 +120,7 @@ fn normalize_for_comparison(s: &str) -> String {
         .to_lowercase()
 }
 
-fn collapse_whitespace<S: AsRef<str>>(input: S) -> String {
+pub(crate) fn collapse_whitespace<S: AsRef<str>>(input: S) -> String {
     let mut result = String::with_capacity(input.as_ref().len());
     let mut last_space = false;
     for ch in input.as_ref().chars() {
@@ -138,7 +138,7 @@ fn collapse_whitespace<S: AsRef<str>>(input: S) -> String {
     result.trim().to_string()
 }
 
-fn extract_article_metadata(note: &Note) -> ArticleMetadata {
+pub(crate) fn extract_article_metadata(note: &Note) -> ArticleMetadata {
     let mut meta = ArticleMetadata::default();
 
     for tag in note.tags() {
@@ -289,7 +289,7 @@ fn format_relative_time(timestamp: u64) -> String {
     }
 }
 
-fn render_markdown(markdown: &str) -> String {
+pub(crate) fn render_markdown(markdown: &str) -> String {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_TABLES);
     options.insert(Options::ENABLE_FOOTNOTES);
@@ -1911,15 +1911,15 @@ fn profile_not_found() -> Result<http::Response<http_body_util::Full<bytes::Byte
 
 /// The text fields of a kind-0 profile, trimmed, with the fallbacks every
 /// profile header uses when a field is missing or blank.
-struct ProfileText<'a> {
-    display_name: &'a str,
-    username: &'a str,
-    about: &'a str,
-    picture: Option<&'a str>,
+pub(crate) struct ProfileText<'a> {
+    pub(crate) display_name: &'a str,
+    pub(crate) username: &'a str,
+    pub(crate) about: &'a str,
+    pub(crate) picture: Option<&'a str>,
 }
 
 impl<'a> ProfileText<'a> {
-    fn new(profile: Option<NdbProfile<'a>>) -> Self {
+    pub(crate) fn new(profile: Option<NdbProfile<'a>>) -> Self {
         let nonblank = |s: Option<&'a str>| s.map(str::trim).filter(|s| !s.is_empty());
         let username = nonblank(profile.and_then(|p| p.name())).unwrap_or("nostrich");
         ProfileText {
@@ -2131,6 +2131,8 @@ struct ProfileHead<'a> {
     og_type: &'a str,
     og_image: &'a str,
     og_image_alt: &'a str,
+    /// A ready-made `feed_link_tag`, or empty.
+    feed_link: &'a str,
 }
 
 /// A whole profile-style HTML page around `body`. Every field of `head` is
@@ -2143,9 +2145,10 @@ fn profile_style_page(head: &ProfileHead<'_>, body: &str) -> String {
     let og_type = html_escape::encode_double_quoted_attribute(head.og_type);
     let og_image = html_escape::encode_double_quoted_attribute(head.og_image);
     let og_image_alt = html_escape::encode_double_quoted_attribute(head.og_image_alt);
+    let feed_link = head.feed_link;
     format!(
         "<!DOCTYPE html>\n\
-<html lang=\"en\">\n  <head>\n    <meta charset=\"UTF-8\" />\n    <title>{page_title}</title>\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <meta name=\"description\" content=\"{description}\" />\n    <link rel=\"canonical\" href=\"{canonical_url}\" />\n    <link rel=\"preload\" href=\"/fonts/PoetsenOne-Regular.ttf\" as=\"font\" type=\"font/ttf\" crossorigin />\n    <link rel=\"stylesheet\" href=\"/damus.css?v=10\" type=\"text/css\" />\n    <meta property=\"og:title\" content=\"{title_attr}\" />\n    <meta property=\"og:description\" content=\"{description}\" />\n    <meta property=\"og:type\" content=\"{og_type}\" />\n    <meta property=\"og:url\" content=\"{canonical_url}\" />\n    <meta property=\"og:image\" content=\"{og_image}\" />\n    <meta property=\"og:image:alt\" content=\"{og_image_alt}\" />\n    <meta property=\"og:image:height\" content=\"600\" />\n    <meta property=\"og:image:width\" content=\"1200\" />\n    <meta property=\"og:image:type\" content=\"image/png\" />\n    <meta property=\"og:site_name\" content=\"Damus\" />\n    <meta name=\"twitter:card\" content=\"summary_large_image\" />\n    <meta name=\"twitter:title\" content=\"{title_attr}\" />\n    <meta name=\"twitter:description\" content=\"{description}\" />\n    <meta name=\"twitter:image\" content=\"{og_image}\" />\n    <meta name=\"theme-color\" content=\"#bd66ff\" />\n  </head>\n  {body}\n</html>\n",
+<html lang=\"en\">\n  <head>\n    <meta charset=\"UTF-8\" />\n    <title>{page_title}</title>\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <meta name=\"description\" content=\"{description}\" />\n    <link rel=\"canonical\" href=\"{canonical_url}\" />\n    {feed_link}\n    <link rel=\"preload\" href=\"/fonts/PoetsenOne-Regular.ttf\" as=\"font\" type=\"font/ttf\" crossorigin />\n    <link rel=\"stylesheet\" href=\"/damus.css?v=10\" type=\"text/css\" />\n    <meta property=\"og:title\" content=\"{title_attr}\" />\n    <meta property=\"og:description\" content=\"{description}\" />\n    <meta property=\"og:type\" content=\"{og_type}\" />\n    <meta property=\"og:url\" content=\"{canonical_url}\" />\n    <meta property=\"og:image\" content=\"{og_image}\" />\n    <meta property=\"og:image:alt\" content=\"{og_image_alt}\" />\n    <meta property=\"og:image:height\" content=\"600\" />\n    <meta property=\"og:image:width\" content=\"1200\" />\n    <meta property=\"og:image:type\" content=\"image/png\" />\n    <meta property=\"og:site_name\" content=\"Damus\" />\n    <meta name=\"twitter:card\" content=\"summary_large_image\" />\n    <meta name=\"twitter:title\" content=\"{title_attr}\" />\n    <meta name=\"twitter:description\" content=\"{description}\" />\n    <meta name=\"twitter:image\" content=\"{og_image}\" />\n    <meta name=\"theme-color\" content=\"#bd66ff\" />\n  </head>\n  {body}\n</html>\n",
     )
 }
 
@@ -2243,6 +2246,11 @@ pub fn serve_profile_html(
     };
     let page_title = format!("{} on nostr", text.display_name);
     let og_image_alt = format!("{}: {}", text.display_name, og_description);
+    let feed_link = app
+        .config
+        .user_by_pubkey(pubkey)
+        .map(|user| feed_link_tag(app, user, text.display_name))
+        .unwrap_or_default();
 
     let main_content_html = format!("{card_html}\n            {recent_notes_html}");
     let scripts = format!("{LOCAL_TIME_SCRIPT}{DAMUS_PLATFORM_SCRIPT}");
@@ -2264,6 +2272,7 @@ pub fn serve_profile_html(
             og_type: "profile",
             og_image: &og_image,
             og_image_alt: &og_image_alt,
+            feed_link: &feed_link,
         },
         &body,
     );
@@ -2408,6 +2417,7 @@ pub fn serve_index_html(
             og_type: "profile",
             og_image: &og_image,
             og_image_alt: text.display_name,
+            feed_link: &feed_link_tag(app, user, text.display_name),
         },
         &body,
     );
@@ -2503,6 +2513,33 @@ fn render_shell_body(
     )
 }
 
+/// A note's body as HTML: its parsed blocks (links, media, mentions) when
+/// nostrdb has them, else the escaped content. Mention links are
+/// site-relative (`/npub1…`).
+pub(crate) fn note_body_html(ndb: &Ndb, txn: &Transaction, note: &Note) -> String {
+    let mut body_buf = Vec::new();
+    match note
+        .key()
+        .and_then(|nk| ndb.get_blocks_by_key(txn, nk).ok())
+    {
+        Some(blocks) => render_note_content(&mut body_buf, note, &blocks, ndb, txn),
+        None => {
+            let _ = write!(body_buf, "{}", html_escape::encode_text(note.content()));
+        }
+    }
+    String::from_utf8(body_buf).unwrap_or_default()
+}
+
+/// The `<link rel="alternate">` tag pointing feed readers at `user`'s Atom
+/// feed, for the `<head>` of their index, profile and post pages.
+fn feed_link_tag(app: &Notecrumbs, user: &IndexedUser, title: &str) -> String {
+    format!(
+        r#"<link rel="alternate" type="application/atom+xml" title="{title}" href="{href}" />"#,
+        title = html_escape::encode_double_quoted_attribute(title),
+        href = html_escape::encode_double_quoted_attribute(&app.config.feed_url(user)),
+    )
+}
+
 /// Renders a single kind:1 note as a compact x.com-style feed row: avatar on the
 /// left, then a meta line (name · handle · time), the note body, embedded
 /// quotes, and engagement stats.
@@ -2537,14 +2574,7 @@ fn build_feed_item_html(
     let time_str = format_relative_time(note.created_at());
     let time_html = html_escape::encode_text(&time_str).into_owned();
 
-    let mut body_buf = Vec::new();
-    let blocks = note.key().and_then(|nk| app.ndb.get_blocks_by_key(txn, nk).ok());
-    if let Some(ref blocks) = blocks {
-        render_note_content(&mut body_buf, note, blocks, &app.ndb, txn);
-    } else {
-        let _ = write!(body_buf, "{}", html_escape::encode_text(note.content()));
-    }
-    let note_body = String::from_utf8(body_buf).unwrap_or_default();
+    let note_body = note_body_html(&app.ndb, txn, note);
 
     let quote_refs = collect_all_quote_refs(&app.ndb, txn, note);
     let quotes_html = build_embedded_quotes_html(&app.ndb, txn, &quote_refs);
@@ -2883,6 +2913,14 @@ pub fn serve_note_html(
         html_escape::encode_double_quoted_attribute(&og_image_alt_text).into_owned();
     let canonical_url_attr =
         html_escape::encode_double_quoted_attribute(&canonical_url).into_owned();
+    let feed_link = app
+        .config
+        .user_by_pubkey(note.pubkey())
+        .map(|user| {
+            let name = ProfileText::new(profile_data).display_name;
+            feed_link_tag(app, user, name)
+        })
+        .unwrap_or_default();
     let scripts = format!("{LOCAL_TIME_SCRIPT}{DAMUS_PLATFORM_SCRIPT}");
 
     let _ = write!(
@@ -2895,6 +2933,7 @@ pub fn serve_note_html(
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="description" content="{og_description}" />
     <link rel="canonical" href="{canonical_url}" />
+    {feed_link}
     <link rel="preload" href="/fonts/PoetsenOne-Regular.ttf" as="font" type="font/ttf" crossorigin />
     <link rel="stylesheet" href="/damus.css?v=10" type="text/css" />
     <meta property="og:title" content="{og_title}" />
@@ -2938,6 +2977,7 @@ pub fn serve_note_html(
         og_image_alt = og_image_alt_attr,
         og_title = og_title_attr,
         canonical_url = canonical_url_attr,
+        feed_link = feed_link,
         og_type = og_type,
         main_content = main_content_html,
         bech32 = note_bech32,

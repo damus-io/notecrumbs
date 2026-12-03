@@ -17,6 +17,7 @@ use tokio::net::TcpListener;
 use tracing::{error, info};
 
 use crate::{
+    config::IndexedUser,
     error::Error,
     permalink::Resolved,
     render::{NoteRenderData, ProfileRenderData, RenderData},
@@ -29,6 +30,7 @@ mod abbrev;
 mod backfill;
 mod config;
 mod error;
+mod feed;
 mod fonts;
 mod gradient;
 mod html;
@@ -600,6 +602,10 @@ async fn serve_path(app: &Notecrumbs, target: &str) -> Result<Response<Full<Byte
         _ => {}
     }
 
+    if let Some(user) = feed_user(app, path) {
+        return feed::serve_feed(app, user);
+    }
+
     if let Some(response) = serve_user_index(app, path, query)? {
         return Ok(response);
     }
@@ -659,6 +665,19 @@ async fn serve_path(app: &Notecrumbs, target: &str) -> Result<Response<Full<Byte
     }
 
     respond(app, &nip19, render_data, is_png, is_json)
+}
+
+/// The indexed user whose Atom feed `path` names: `/feed.xml` is the
+/// personal owner's, `/{username}/feed.xml` a gateway user's. `None` for
+/// anything else, which falls through (a gateway `/feed.xml` 404s).
+fn feed_user<'a>(app: &'a Notecrumbs, path: &str) -> Option<&'a IndexedUser> {
+    match path.strip_suffix("/feed.xml")? {
+        "" => app.config.owner(),
+        prefix => {
+            let name = prefix.strip_prefix('/').filter(|n| !n.contains('/'))?;
+            app.config.user_by_prefix(Some(name))
+        }
+    }
 }
 
 /// Serve `/{username}` as that gateway user's index page. `Ok(None)` when
@@ -1860,5 +1879,144 @@ mod tests {
         assert!(other_body.contains(&format!(
             r#"<link rel="canonical" href="https://example.com/{other_npub}" />"#
         )));
+    }
+
+    // ---- Atom feeds ----
+
+    /// The `<entry>` elements of a feed as (title, link) pairs, in order.
+    fn feed_entries(xml: &str) -> Vec<(String, String)> {
+        let doc = roxmltree::Document::parse(xml).expect("feed parses as XML");
+        doc.root_element()
+            .children()
+            .filter(|n| n.has_tag_name("entry"))
+            .map(|entry| {
+                let title = entry
+                    .children()
+                    .find(|n| n.has_tag_name("title"))
+                    .and_then(|n| n.text())
+                    .unwrap_or_default()
+                    .to_string();
+                let link = entry
+                    .children()
+                    .find(|n| n.has_tag_name("link"))
+                    .and_then(|n| n.attribute("href"))
+                    .unwrap_or_default()
+                    .to_string();
+                (title, link)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn personal_feed_lists_the_index_posts() {
+        let (app, owner) = personal_app_with_owner("personal-feed").await;
+        ingest_index_posts(&app, &owner).await;
+        ingest(
+            &app,
+            &sign_note(
+                &owner,
+                "escape <b>me</b> & ]]> please",
+                NOON_JAN_1_2024 - 60,
+            ),
+        )
+        .await;
+
+        let resp = serve_path(&app, "/feed.xml").await.expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()[header::CONTENT_TYPE],
+            "application/atom+xml; charset=utf-8"
+        );
+        let xml = body_string(resp).await;
+        assert!(!xml.contains("]]>"), "{xml}");
+        assert!(!xml.contains("reply one") && !xml.contains("reply two"));
+        assert!(xml.contains(
+            r#"<link rel="self" type="application/atom+xml" href="https://example.com/feed.xml"/>"#
+        ));
+        assert!(
+            xml.contains(r#"<link rel="alternate" type="text/html" href="https://example.com/"/>"#)
+        );
+
+        let entries = feed_entries(&xml);
+        let titles: Vec<&str> = entries.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "My <Post>",
+                "top three",
+                "top two",
+                "top one",
+                "escape <b>me</b> & ]]> please"
+            ]
+        );
+        assert_eq!(entries[0].1, "https://example.com/2024/01/01/my-post");
+        for (_, link) in &entries[1..] {
+            assert!(
+                link.starts_with("https://example.com/2024/01/01/"),
+                "{link}"
+            );
+        }
+
+        // The feed is linked from the index and from the owner's post pages.
+        let alternate = r#"<link rel="alternate" type="application/atom+xml" title="nostrich" href="https://example.com/feed.xml" />"#;
+        let resp = serve_path(&app, "/").await.expect("response");
+        assert!(body_string(resp).await.contains(alternate));
+        let post_path = entries[1].1.strip_prefix("https://example.com").unwrap();
+        let resp = serve_path(&app, post_path).await.expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(body_string(resp).await.contains(alternate));
+        assert_eq!(stream_calls(&app).await, 0);
+    }
+
+    #[tokio::test]
+    async fn gateway_feed_is_per_username() {
+        let jb55 = Keys::generate();
+        let users = vec![IndexedUser {
+            name: Some("jb55".to_string()),
+            pubkey: jb55.public_key().to_bytes(),
+        }];
+        let app = test_app_with_users(Mode::Gateway, "gateway-feed", users).await;
+        ingest_index_posts(&app, &jb55).await;
+
+        let resp = serve_path(&app, "/jb55/feed.xml").await.expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let xml = body_string(resp).await;
+        assert!(xml.contains("<id>https://example.com/jb55/feed.xml</id>"));
+        let entries = feed_entries(&xml);
+        assert_eq!(entries.len(), 4);
+        for (_, link) in &entries {
+            assert!(
+                link.starts_with("https://example.com/jb55/2024/01/01/"),
+                "{link}"
+            );
+        }
+
+        let resp = serve_path(&app, "/jb55").await.expect("response");
+        assert!(body_string(resp)
+            .await
+            .contains(r#"href="https://example.com/jb55/feed.xml" />"#));
+
+        // Gateway has no root feed, and only listed names have one.
+        for path in ["/feed.xml", "/bob/feed.xml", "/a/jb55/feed.xml"] {
+            let resp = serve_path(&app, path).await.expect("response");
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn feed_caps_at_feed_size() {
+        let (app, owner) = personal_app_with_owner("feed-cap").await;
+        for i in 0..(feed::FEED_SIZE as u64 + 5) {
+            ingest(
+                &app,
+                &sign_note(&owner, &format!("n{i}"), NOON_JAN_1_2024 + i),
+            )
+            .await;
+        }
+        let resp = serve_path(&app, "/feed.xml").await.expect("response");
+        let entries = feed_entries(&body_string(resp).await);
+        assert_eq!(entries.len(), feed::FEED_SIZE);
+        assert_eq!(entries[0].0, format!("n{}", feed::FEED_SIZE + 4));
+        assert_eq!(entries.last().unwrap().0, "n5");
     }
 }

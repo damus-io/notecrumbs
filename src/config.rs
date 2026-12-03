@@ -213,6 +213,15 @@ impl Config {
         }
     }
 
+    /// The URL of `user`'s Atom feed: `{base}/feed.xml` for the personal
+    /// owner, `{base}/{name}/feed.xml` for a gateway user.
+    pub fn feed_url(&self, user: &IndexedUser) -> String {
+        match &user.name {
+            Some(name) => format!("{}/{name}/feed.xml", self.base_url),
+            None => format!("{}/feed.xml", self.base_url),
+        }
+    }
+
     /// The personal-mode owner; `None` in gateway mode.
     pub fn owner(&self) -> Option<&IndexedUser> {
         match self.mode {

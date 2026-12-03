@@ -30,11 +30,16 @@ fn days_ago(days: u64) -> u64 {
         .saturating_sub(days * 24 * 60 * 60)
 }
 
-/// Escape special XML characters in a string
-fn xml_escape(s: &str) -> String {
+/// Escape special XML characters in a string, dropping the control
+/// characters XML 1.0 forbids outright (a note may contain them, and one
+/// would make the whole document unparseable).
+pub(crate) fn xml_escape(s: &str) -> String {
     let mut result = String::with_capacity(s.len());
     for c in s.chars() {
         match c {
+            '\t' | '\n' | '\r' => result.push(c),
+            c if (c as u32) < 0x20 => {}
+            '\u{FFFE}' | '\u{FFFF}' => {}
             '&' => result.push_str("&amp;"),
             '<' => result.push_str("&lt;"),
             '>' => result.push_str("&gt;"),
@@ -288,6 +293,7 @@ mod tests {
         assert_eq!(xml_escape("a&b"), "a&amp;b");
         assert_eq!(xml_escape("<tag>"), "&lt;tag&gt;");
         assert_eq!(xml_escape("\"quoted\""), "&quot;quoted&quot;");
+        assert_eq!(xml_escape("a\u{0}b\u{1b}c\td\n"), "abc\td\n");
     }
 
     #[test]

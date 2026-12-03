@@ -45,3 +45,7 @@ metrics-exporter-prometheus = "0.13"
 dashmap = "6"
 clap = { version = "4", features = ["derive", "env"] }
 percent-encoding = "2"
+
+[dev-dependencies]
+# Already in the tree (via usvg); parses the Atom feed in tests.
+roxmltree = "0.15"

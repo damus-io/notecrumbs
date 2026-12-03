@@ -35,11 +35,23 @@ body {
 
 body {
   font-family: var(--damus-font);
-  background: var(--damus-gradient), var(--damus-bg);
-  background-attachment: fixed;
+  background: var(--damus-bg);
   color: var(--damus-text);
   line-height: 1.6;
   letter-spacing: -0.01em;
+}
+
+/* The gradient lives on its own fixed layer, which the browser composites
+   once, rather than as a `background-attachment: fixed` background, which
+   repaints the whole viewport every scroll frame and flickers under the
+   backdrop-filter blurs. */
+body::before {
+  content: "";
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  background: var(--damus-gradient), var(--damus-bg);
+  pointer-events: none;
 }
 
 h1,

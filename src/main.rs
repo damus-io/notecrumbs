@@ -31,6 +31,7 @@ mod error;
 mod fonts;
 mod gradient;
 mod html;
+mod index_sync;
 mod nip19;
 mod permalink;
 mod pfp;
@@ -826,6 +827,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     spawn_relay_pool_metrics_logger(relay_pool.clone());
     // Idle until something subscribes; costs nothing in gateway mode.
     relay_pool.spawn_ingest(ndb.clone());
+    index_sync::spawn(
+        ndb.clone(),
+        relay_pool.clone(),
+        config.users.clone(),
+        &config.relays,
+    );
     let app = Notecrumbs::new(ndb, config, keys, relay_pool, timeout, prometheus_handle);
 
     // We start a loop to continuously accept incoming connections

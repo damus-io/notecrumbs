@@ -176,7 +176,6 @@ impl RelayPool {
     /// in the pool yet. Events arrive on [`Client::notifications`], which
     /// [`RelayPool::spawn_ingest`] drains into nostrdb; the subscription stays
     /// open until [`RelayPool::unsubscribe`] is called.
-    #[allow(dead_code)] // used by the index-mode sync engine
     pub async fn subscribe_to(
         &self,
         relays: Vec<RelayUrl>,

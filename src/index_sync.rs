@@ -306,7 +306,7 @@ impl RelayList {
 }
 
 /// The newest relay list each user has in nostrdb.
-fn stored_relay_lists(
+pub(crate) fn stored_relay_lists(
     ndb: &Ndb,
     users: &[IndexedUser],
 ) -> HashMap<[u8; 32], StoredRelayList> {

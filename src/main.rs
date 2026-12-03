@@ -36,6 +36,8 @@ mod index_sync;
 mod nip19;
 mod permalink;
 mod pfp;
+#[cfg(test)]
+mod query_bench;
 mod relay_pool;
 mod render;
 mod sitemap;

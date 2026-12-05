@@ -453,18 +453,8 @@ pub fn render_note_content(
                 };
 
                 if let Some(pk) = pubkey {
-                    // Profile/pubkey mentions: show the human-readable name
-                    let record = ndb.get_profile_by_pubkey(txn, pk).ok();
-                    let display = get_profile_display_name(record.as_ref())
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| abbrev_str(block.as_str()));
-                    let display_html = html_escape::encode_text(&display);
-                    let _ = write!(
-                        body,
-                        r#"<a href="/{bech32}">@{display}</a>"#,
-                        bech32 = block.as_str(),
-                        display = display_html
-                    );
+                    // Profile/pubkey mentions: a chip with their avatar and name
+                    let _ = write!(body, "{}", profile_chip_html(ndb, txn, pk, block.as_str()));
                 } else {
                     match mention {
                         // Event/note mentions: skip inline rendering (shown as embedded quotes)
@@ -2022,7 +2012,14 @@ fn mention_link_html(ndb: &Ndb, txn: &Transaction, bech32: &str) -> Option<Strin
             ))
         }
     };
-    let record = ndb.get_profile_by_pubkey(txn, &pubkey).ok();
+    Some(profile_chip_html(ndb, txn, &pubkey, bech32))
+}
+
+/// A profile mention as a chip linking to `/{bech32}`: the person's avatar
+/// and display name from nostrdb, else the bundled avatar and the
+/// abbreviated bech32. Used for mentions in notes and in bios.
+fn profile_chip_html(ndb: &Ndb, txn: &Transaction, pubkey: &[u8; 32], bech32: &str) -> String {
+    let record = ndb.get_profile_by_pubkey(txn, pubkey).ok();
     let name = get_profile_display_name(record.as_ref())
         .map(str::to_string)
         .unwrap_or_else(|| abbrev_str(bech32));
@@ -2033,11 +2030,12 @@ fn mention_link_html(ndb: &Ndb, txn: &Transaction, bech32: &str) -> Option<Strin
         .map(str::trim)
         .filter(|url| !url.is_empty())
         .unwrap_or("/assets/default_pfp.jpg");
-    Some(format!(
+    format!(
         r#"<a class="damus-mention-chip" href="/{bech32}"><img src="{picture}" alt="" width="20" height="20" /><span>{name}</span></a>"#,
+        bech32 = html_escape::encode_double_quoted_attribute(bech32),
         picture = html_escape::encode_double_quoted_attribute(picture),
         name = html_escape::encode_text(&name),
-    ))
+    )
 }
 
 fn build_profile_card_html(
@@ -2229,7 +2227,7 @@ fn profile_style_page(head: &ProfileHead<'_>, body: &str) -> String {
     let theme_color = html_escape::encode_double_quoted_attribute(head.theme_color);
     format!(
         "<!DOCTYPE html>\n\
-<html lang=\"en\">\n  <head>\n    <meta charset=\"UTF-8\" />\n    <title>{page_title}</title>\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <meta name=\"description\" content=\"{description}\" />\n    {robots}\n    <link rel=\"canonical\" href=\"{canonical_url}\" />\n    {feed_link}\n    <link rel=\"preload\" href=\"/fonts/PoetsenOne-Regular.ttf\" as=\"font\" type=\"font/ttf\" crossorigin />\n    <link rel=\"stylesheet\" href=\"/damus.css?v=18\" type=\"text/css\" />\n    <meta property=\"og:title\" content=\"{title_attr}\" />\n    <meta property=\"og:description\" content=\"{description}\" />\n    <meta property=\"og:type\" content=\"{og_type}\" />\n    <meta property=\"og:url\" content=\"{canonical_url}\" />\n    <meta property=\"og:image\" content=\"{og_image}\" />\n    <meta property=\"og:image:alt\" content=\"{og_image_alt}\" />\n    <meta property=\"og:image:height\" content=\"600\" />\n    <meta property=\"og:image:width\" content=\"1200\" />\n    <meta property=\"og:image:type\" content=\"image/png\" />\n    <meta property=\"og:site_name\" content=\"{site_name}\" />\n    <meta name=\"twitter:card\" content=\"summary_large_image\" />\n    <meta name=\"twitter:title\" content=\"{title_attr}\" />\n    <meta name=\"twitter:description\" content=\"{description}\" />\n    <meta name=\"twitter:image\" content=\"{og_image}\" />\n    <meta name=\"theme-color\" content=\"{theme_color}\" />\n  </head>\n  {body}\n</html>\n",
+<html lang=\"en\">\n  <head>\n    <meta charset=\"UTF-8\" />\n    <title>{page_title}</title>\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <meta name=\"description\" content=\"{description}\" />\n    {robots}\n    <link rel=\"canonical\" href=\"{canonical_url}\" />\n    {feed_link}\n    <link rel=\"preload\" href=\"/fonts/PoetsenOne-Regular.ttf\" as=\"font\" type=\"font/ttf\" crossorigin />\n    <link rel=\"stylesheet\" href=\"/damus.css?v=19\" type=\"text/css\" />\n    <meta property=\"og:title\" content=\"{title_attr}\" />\n    <meta property=\"og:description\" content=\"{description}\" />\n    <meta property=\"og:type\" content=\"{og_type}\" />\n    <meta property=\"og:url\" content=\"{canonical_url}\" />\n    <meta property=\"og:image\" content=\"{og_image}\" />\n    <meta property=\"og:image:alt\" content=\"{og_image_alt}\" />\n    <meta property=\"og:image:height\" content=\"600\" />\n    <meta property=\"og:image:width\" content=\"1200\" />\n    <meta property=\"og:image:type\" content=\"image/png\" />\n    <meta property=\"og:site_name\" content=\"{site_name}\" />\n    <meta name=\"twitter:card\" content=\"summary_large_image\" />\n    <meta name=\"twitter:title\" content=\"{title_attr}\" />\n    <meta name=\"twitter:description\" content=\"{description}\" />\n    <meta name=\"twitter:image\" content=\"{og_image}\" />\n    <meta name=\"theme-color\" content=\"{theme_color}\" />\n  </head>\n  {body}\n</html>\n",
     )
 }
 
@@ -3167,7 +3165,7 @@ pub fn serve_home_feed(app: &Notecrumbs) -> Result<Response<Full<Bytes>>, Error>
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="description" content="{description}" />
     <link rel="preload" href="/fonts/PoetsenOne-Regular.ttf" as="font" type="font/ttf" crossorigin />
-    <link rel="stylesheet" href="/damus.css?v=18" type="text/css" />
+    <link rel="stylesheet" href="/damus.css?v=19" type="text/css" />
     <meta property="og:title" content="{og_title}" />
     <meta property="og:description" content="{description}" />
     <meta property="og:type" content="website" />
@@ -3453,7 +3451,7 @@ pub fn serve_note_html(
     <link rel="canonical" href="{canonical_url}" />
     {feed_link}
     <link rel="preload" href="/fonts/PoetsenOne-Regular.ttf" as="font" type="font/ttf" crossorigin />
-    <link rel="stylesheet" href="/damus.css?v=18" type="text/css" />
+    <link rel="stylesheet" href="/damus.css?v=19" type="text/css" />
     <meta property="og:title" content="{og_title}" />
     <meta property="og:description" content="{og_description}" />
     <meta property="og:type" content="{og_type}" />
@@ -3556,6 +3554,41 @@ mod tests {
             format!(
                 r#"I &lt;3 zaps<br/>💍<a class="damus-mention-chip" href="/{alice_npub}"><img src="https://example.com/alice.jpg" alt="" width="20" height="20" /><span>alice</span></a><br/>see <a class="damus-mention-chip" href="/{bob_npub}"><img src="/assets/default_pfp.jpg" alt="" width="20" height="20" /><span>{bob}</span></a>, or nostr:nope"#,
                 bob = abbrev_str(&bob_npub),
+            )
+        );
+    }
+
+    /// A profile mention in a note's content renders as the same chip as
+    /// in a bio.
+    #[tokio::test]
+    async fn note_mentions_render_as_chips() {
+        let ndb = temp_ndb("note-mention-chips");
+        let alice = build_note(
+            &[4u8; 32],
+            0,
+            r#"{"name":"alice","picture":"https://example.com/alice.jpg"}"#,
+            1_700_000_000,
+            &[],
+        );
+        let alice_npub = PublicKey::from_slice(alice.pubkey())
+            .unwrap()
+            .to_bech32()
+            .unwrap();
+        let post = build_note(
+            &[5u8; 32],
+            1,
+            &format!("thanks nostr:{alice_npub}!"),
+            1_700_000_100,
+            &[],
+        );
+        ingest(&ndb, &[alice, post.clone()]).await;
+
+        let txn = Transaction::new(&ndb).unwrap();
+        let stored = ndb.get_note_by_id(&txn, post.id()).unwrap();
+        assert_eq!(
+            note_body_html(&ndb, &txn, &stored),
+            format!(
+                r#"thanks <a class="damus-mention-chip" href="/{alice_npub}"><img src="https://example.com/alice.jpg" alt="" width="20" height="20" /><span>alice</span></a>!"#
             )
         );
     }

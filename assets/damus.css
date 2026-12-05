@@ -2027,10 +2027,11 @@ body.nc-personal .damus-note-avatar {
   background: rgba(255, 255, 255, 0.08);
   border: 1px solid rgba(255, 255, 255, 0.12);
   color: var(--damus-text);
+  font-family: var(--damus-font);
   font-weight: 600;
-  font-size: 0.95em;
+  font-size: 0.9em;
   line-height: 1.4;
-  vertical-align: middle;
+  vertical-align: baseline;
   transition: border-color 160ms ease, background 160ms ease;
 }
 
@@ -2041,10 +2042,15 @@ body.nc-personal .damus-note-avatar {
   text-decoration: none;
 }
 
-.damus-mention-chip img {
-  width: 20px;
-  height: 20px;
+/* Beats `.damus-note-body img`, which gives note images margins and a
+   shadow; the avatar scales with the text around it. */
+.damus-mention-chip img,
+.damus-note-body .damus-mention-chip img {
+  width: 1.4em;
+  height: 1.4em;
+  margin: 0;
   border-radius: 50%;
+  box-shadow: none;
   object-fit: cover;
   flex-shrink: 0;
   background: rgba(255, 255, 255, 0.1);

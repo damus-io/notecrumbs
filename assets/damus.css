@@ -1137,6 +1137,20 @@ a:hover {
   text-decoration: underline;
 }
 
+.damus-feed-reply {
+  color: var(--damus-muted);
+  font-size: 0.9rem;
+  margin-bottom: 2px;
+}
+
+.damus-feed-reply a {
+  color: var(--damus-accent);
+}
+
+.damus-feed-reply a:hover {
+  text-decoration: underline;
+}
+
 .damus-feed-content.damus-note-body {
   font-size: 0.98rem;
   line-height: 1.55;

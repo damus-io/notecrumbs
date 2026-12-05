@@ -1897,6 +1897,62 @@ mod tests {
         )));
     }
 
+    #[tokio::test]
+    async fn profile_feed_marks_replies() {
+        let (app, owner) = personal_app_with_owner("profile-replies").await;
+        let alice = Keys::generate();
+        for (keys, name) in [(&owner, "owner"), (&alice, "alice")] {
+            let metadata = EventBuilder::metadata(&Metadata::new().name(name))
+                .sign_with_keys(keys)
+                .expect("sign metadata");
+            ingest(&app, &metadata).await;
+        }
+        let parent = sign_note(&alice, "a note of alice's", NOON_JAN_1_2024);
+        let missing = sign_note(&alice, "never synced", NOON_JAN_1_2024);
+        let reply_to = |to: &Event, content: &str| {
+            EventBuilder::text_note(content)
+                .tags([Tag::parse(["e", &to.id.to_hex(), "", "root"]).unwrap()])
+                .custom_created_at(Timestamp::from(NOON_JAN_1_2024 + 60))
+                .sign_with_keys(&owner)
+                .expect("sign reply")
+        };
+        let known = reply_to(&parent, "replying to alice");
+        let unknown = reply_to(&missing, "replying to a missing note");
+        let top = sign_note(&owner, "a top-level note", NOON_JAN_1_2024 + 120);
+        for event in [&parent, &known, &unknown, &top] {
+            ingest(&app, event).await;
+        }
+
+        let key = {
+            let txn = Transaction::new(&app.ndb).unwrap();
+            app.ndb
+                .get_profilekey_by_pubkey(&txn, &owner.public_key().to_bytes())
+                .unwrap()
+        };
+        let body = body_string(
+            html::serve_profile_html(
+                &app,
+                &Nip19::Pubkey(owner.public_key()),
+                Some(&ProfileRenderData::Profile(key)),
+            )
+            .expect("profile html"),
+        )
+        .await;
+
+        let link = |event: &Event| format!("https://example.com/{}", event.id.to_bech32().unwrap());
+        assert!(body.contains(&format!(
+            r#"Replying to <a href="{}">@alice</a>"#,
+            link(&parent)
+        )));
+        // The parent isn't in nostrdb: still a reply, linked by id.
+        assert!(body.contains(&format!(
+            r#"Replying to <a href="{}">a note</a>"#,
+            link(&missing)
+        )));
+        // Only the two replies get the line, not the top-level note.
+        assert_eq!(body.matches(r#"class="damus-feed-reply""#).count(), 2);
+    }
+
     const NOINDEX: &str = r#"<meta name="robots" content="noindex" />"#;
 
     /// The HTML of a stored note, requested by nevent.

@@ -2160,7 +2160,7 @@ fn profile_style_page(head: &ProfileHead<'_>, body: &str) -> String {
     let robots = robots_meta(head.noindex);
     format!(
         "<!DOCTYPE html>\n\
-<html lang=\"en\">\n  <head>\n    <meta charset=\"UTF-8\" />\n    <title>{page_title}</title>\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <meta name=\"description\" content=\"{description}\" />\n    {robots}\n    <link rel=\"canonical\" href=\"{canonical_url}\" />\n    {feed_link}\n    <link rel=\"preload\" href=\"/fonts/PoetsenOne-Regular.ttf\" as=\"font\" type=\"font/ttf\" crossorigin />\n    <link rel=\"stylesheet\" href=\"/damus.css?v=11\" type=\"text/css\" />\n    <meta property=\"og:title\" content=\"{title_attr}\" />\n    <meta property=\"og:description\" content=\"{description}\" />\n    <meta property=\"og:type\" content=\"{og_type}\" />\n    <meta property=\"og:url\" content=\"{canonical_url}\" />\n    <meta property=\"og:image\" content=\"{og_image}\" />\n    <meta property=\"og:image:alt\" content=\"{og_image_alt}\" />\n    <meta property=\"og:image:height\" content=\"600\" />\n    <meta property=\"og:image:width\" content=\"1200\" />\n    <meta property=\"og:image:type\" content=\"image/png\" />\n    <meta property=\"og:site_name\" content=\"Damus\" />\n    <meta name=\"twitter:card\" content=\"summary_large_image\" />\n    <meta name=\"twitter:title\" content=\"{title_attr}\" />\n    <meta name=\"twitter:description\" content=\"{description}\" />\n    <meta name=\"twitter:image\" content=\"{og_image}\" />\n    <meta name=\"theme-color\" content=\"#bd66ff\" />\n  </head>\n  {body}\n</html>\n",
+<html lang=\"en\">\n  <head>\n    <meta charset=\"UTF-8\" />\n    <title>{page_title}</title>\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <meta name=\"description\" content=\"{description}\" />\n    {robots}\n    <link rel=\"canonical\" href=\"{canonical_url}\" />\n    {feed_link}\n    <link rel=\"preload\" href=\"/fonts/PoetsenOne-Regular.ttf\" as=\"font\" type=\"font/ttf\" crossorigin />\n    <link rel=\"stylesheet\" href=\"/damus.css?v=12\" type=\"text/css\" />\n    <meta property=\"og:title\" content=\"{title_attr}\" />\n    <meta property=\"og:description\" content=\"{description}\" />\n    <meta property=\"og:type\" content=\"{og_type}\" />\n    <meta property=\"og:url\" content=\"{canonical_url}\" />\n    <meta property=\"og:image\" content=\"{og_image}\" />\n    <meta property=\"og:image:alt\" content=\"{og_image_alt}\" />\n    <meta property=\"og:image:height\" content=\"600\" />\n    <meta property=\"og:image:width\" content=\"1200\" />\n    <meta property=\"og:image:type\" content=\"image/png\" />\n    <meta property=\"og:site_name\" content=\"Damus\" />\n    <meta name=\"twitter:card\" content=\"summary_large_image\" />\n    <meta name=\"twitter:title\" content=\"{title_attr}\" />\n    <meta name=\"twitter:description\" content=\"{description}\" />\n    <meta name=\"twitter:image\" content=\"{og_image}\" />\n    <meta name=\"theme-color\" content=\"#bd66ff\" />\n  </head>\n  {body}\n</html>\n",
     )
 }
 
@@ -2555,9 +2555,42 @@ fn feed_link_tag(app: &Notecrumbs, user: &IndexedUser, title: &str) -> String {
     )
 }
 
+/// The "Replying to …" line over a reply in a feed, linking to the note it
+/// replies to: that note's author when nostrdb has it, else "a note" (in
+/// personal mode a parent arrives only if context backfill found it). Empty
+/// for a note that isn't a reply.
+fn feed_reply_html(ndb: &Ndb, txn: &Transaction, note: &Note, base_url: &str) -> String {
+    use nostrdb::NoteReply;
+
+    let Some(parent) = NoteReply::new(note.tags()).reply() else {
+        return String::new();
+    };
+    let target = ndb
+        .get_note_by_id(txn, parent.id)
+        .ok()
+        .and_then(|parent| {
+            get_profile_display_name(
+                ndb.get_profile_by_pubkey(txn, parent.pubkey())
+                    .ok()
+                    .as_ref(),
+            )
+            .map(|name| format!("@{name}"))
+        })
+        .unwrap_or_else(|| "a note".to_string());
+    let link = EventId::from_byte_array(*parent.id)
+        .to_bech32()
+        .map(|b| format!("{base_url}/{b}"))
+        .unwrap_or_else(|_| "#".to_string());
+    format!(
+        r#"<div class="damus-feed-reply">Replying to <a href="{}">{}</a></div>"#,
+        html_escape::encode_double_quoted_attribute(&link),
+        html_escape::encode_text(&target)
+    )
+}
+
 /// Renders a single kind:1 note as a compact x.com-style feed row: avatar on the
-/// left, then a meta line (name · handle · time), the note body, embedded
-/// quotes, and engagement stats.
+/// left, then a meta line (name · handle · time), a "Replying to" line for a
+/// reply, the note body, embedded quotes, and engagement stats.
 fn build_feed_item_html(
     app: &Notecrumbs,
     txn: &Transaction,
@@ -2589,6 +2622,7 @@ fn build_feed_item_html(
     let time_str = format_relative_time(note.created_at());
     let time_html = html_escape::encode_text(&time_str).into_owned();
 
+    let reply_html = feed_reply_html(&app.ndb, txn, note, base_url);
     let note_body = note_body_html(&app.ndb, txn, note);
 
     let quote_refs = collect_all_quote_refs(&app.ndb, txn, note);
@@ -2614,6 +2648,7 @@ fn build_feed_item_html(
               <span class="damus-feed-dot">·</span>
               <a href="{note_href}" class="damus-feed-time">{time}</a>
             </div>
+            {reply}
             <div class="damus-feed-content damus-note-body">{body}</div>
             {quotes}
             {stats}
@@ -2626,6 +2661,7 @@ fn build_feed_item_html(
         handle = handle_html,
         note_href = note_href,
         time = time_html,
+        reply = reply_html,
         body = note_body,
         quotes = quotes_html,
         stats = stats_html,
@@ -2695,7 +2731,7 @@ pub fn serve_home_feed(app: &Notecrumbs) -> Result<Response<Full<Bytes>>, Error>
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="description" content="{description}" />
     <link rel="preload" href="/fonts/PoetsenOne-Regular.ttf" as="font" type="font/ttf" crossorigin />
-    <link rel="stylesheet" href="/damus.css?v=11" type="text/css" />
+    <link rel="stylesheet" href="/damus.css?v=12" type="text/css" />
     <meta property="og:title" content="{og_title}" />
     <meta property="og:description" content="{description}" />
     <meta property="og:type" content="website" />
@@ -2950,7 +2986,7 @@ pub fn serve_note_html(
     <link rel="canonical" href="{canonical_url}" />
     {feed_link}
     <link rel="preload" href="/fonts/PoetsenOne-Regular.ttf" as="font" type="font/ttf" crossorigin />
-    <link rel="stylesheet" href="/damus.css?v=11" type="text/css" />
+    <link rel="stylesheet" href="/damus.css?v=12" type="text/css" />
     <meta property="og:title" content="{og_title}" />
     <meta property="og:description" content="{og_description}" />
     <meta property="og:type" content="{og_type}" />

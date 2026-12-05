@@ -1696,8 +1696,7 @@ body.nc-personal .damus-card {
   box-shadow: 0 0 0 5px rgba(255, 178, 107, 0.16);
 }
 
-/* Each post a card; the owner's own avatar and name are dropped, since
-   every row is theirs, so a note reads "time, then body" */
+/* Each post a card, with its author's avatar and name as on any feed */
 .nc-journal .damus-feed-item {
   background: var(--damus-card-bg);
   border: 1px solid var(--damus-card-border);
@@ -1712,12 +1711,6 @@ body.nc-personal .damus-card {
   transform: translateY(-1px);
 }
 
-.nc-index .damus-feed-item:not(.damus-index-article) .damus-feed-avatar-link,
-.nc-index .damus-feed-item:not(.damus-index-article) .damus-feed-author,
-.nc-index .damus-feed-item:not(.damus-index-article) .damus-feed-handle,
-.nc-index .damus-feed-item:not(.damus-index-article) .damus-feed-dot {
-  display: none;
-}
 
 .nc-journal .damus-feed-time {
   font-size: 0.85rem;

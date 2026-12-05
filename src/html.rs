@@ -1971,6 +1971,66 @@ fn stored_relay_entries(ndb: &Ndb, txn: &Transaction, pubkey: &[u8; 32]) -> Vec<
 
 /// The profile header card shared by profile and index pages: picture,
 /// names, about, npub/nip05/website/lud16 rows and the relay list.
+/// A kind-0 `about` as HTML: escaped text with line breaks, and each
+/// `nostr:` mention linked the way note content links it (profiles as
+/// `@name`, anything else as its abbreviated bech32). nostrdb only parses
+/// note content into blocks, so this scans for the `nostr:` prefix itself.
+/// Text that merely looks like a mention but doesn't decode stays text.
+fn about_html(ndb: &Ndb, txn: &Transaction, about: &str) -> String {
+    fn push_text(out: &mut String, text: &str) {
+        out.push_str(&html_escape::encode_text(text).replace('\n', "<br/>"));
+    }
+
+    const PREFIX: &str = "nostr:";
+    let mut out = String::new();
+    let mut rest = about;
+    while let Some(at) = rest.find(PREFIX) {
+        push_text(&mut out, &rest[..at]);
+        let tail = &rest[at + PREFIX.len()..];
+        let len = tail
+            .find(|c: char| !c.is_ascii_alphanumeric())
+            .unwrap_or(tail.len());
+        let bech32 = &tail[..len];
+        match mention_link_html(ndb, txn, bech32) {
+            Some(link) => {
+                out.push_str(&link);
+                rest = &tail[len..];
+            }
+            None => {
+                push_text(&mut out, PREFIX);
+                rest = tail;
+            }
+        }
+    }
+    push_text(&mut out, rest);
+    out
+}
+
+/// A site-relative link for one bech32 mention, or `None` if it doesn't
+/// decode. Profiles show their display name from nostrdb when it has one.
+fn mention_link_html(ndb: &Ndb, txn: &Transaction, bech32: &str) -> Option<String> {
+    let pubkey = match Nip19::from_bech32(bech32).ok()? {
+        Nip19::Pubkey(pk) => Some(pk.to_bytes()),
+        Nip19::Profile(profile) => Some(profile.public_key.to_bytes()),
+        Nip19::Secret(_) => return None,
+        _ => None,
+    };
+    let text = match pubkey {
+        Some(pk) => {
+            let record = ndb.get_profile_by_pubkey(txn, &pk).ok();
+            let name = get_profile_display_name(record.as_ref())
+                .map(str::to_string)
+                .unwrap_or_else(|| abbrev_str(bech32));
+            format!("@{name}")
+        }
+        None => abbrev_str(bech32),
+    };
+    Some(format!(
+        r#"<a href="/{bech32}">{text}</a>"#,
+        text = html_escape::encode_text(&text)
+    ))
+}
+
 fn build_profile_card_html(
     ndb: &Ndb,
     txn: &Transaction,
@@ -2090,9 +2150,7 @@ fn build_profile_card_html(
     let about_html = if text.about.is_empty() {
         String::new()
     } else {
-        let about_text = html_escape::encode_text(text.about)
-            .into_owned()
-            .replace("\n", "<br/>");
+        let about_text = about_html(ndb, txn, text.about);
         format!(r#"<p class="damus-profile-about">{}</p>"#, about_text)
     };
 
@@ -2405,7 +2463,7 @@ pub fn serve_index_html(
     // Personal mode's index is the owner's blog front page.
     let owner = OwnerSite::lookup(app, &txn).filter(|owner| owner.user.pubkey == user.pubkey);
     let header_html = match &owner {
-        Some(owner) => build_owner_masthead_html(app, owner),
+        Some(owner) => build_owner_masthead_html(app, &txn, owner),
         None => build_profile_card_html(&app.ndb, &txn, profile, &user.pubkey),
     };
 
@@ -2679,7 +2737,7 @@ fn render_personal_body(
 /// The top of the personal index: the owner's banner, avatar, name, handle,
 /// website, NIP-05 and about, with subscribe/follow buttons, in place of
 /// the gateway's full profile card.
-fn build_owner_masthead_html(app: &Notecrumbs, owner: &OwnerSite<'_>) -> String {
+fn build_owner_masthead_html(app: &Notecrumbs, txn: &Transaction, owner: &OwnerSite<'_>) -> String {
     let attr = |s: &str| html_escape::encode_double_quoted_attribute(s).into_owned();
     fn nonblank(s: Option<&str>) -> Option<&str> {
         s.map(str::trim).filter(|s| !s.is_empty())
@@ -2729,12 +2787,12 @@ fn build_owner_masthead_html(app: &Notecrumbs, owner: &OwnerSite<'_>) -> String 
         )
     };
 
-    let about_html = if owner.text.about.is_empty() {
+    let about_block = if owner.text.about.is_empty() {
         String::new()
     } else {
         format!(
             r#"<p class="nc-masthead-about">{}</p>"#,
-            html_escape::encode_text(owner.text.about).replace('\n', "<br/>")
+            about_html(&app.ndb, txn, owner.text.about)
         )
     };
 
@@ -2751,7 +2809,7 @@ fn build_owner_masthead_html(app: &Notecrumbs, owner: &OwnerSite<'_>) -> String 
             </div>
             <h1 class="nc-masthead-name">{name}</h1>
             {meta_html}
-            {about_html}
+            {about_block}
           </div>
         </header>"#,
         avatar = attr(&owner.avatar_url(&app.config.base_url)),
@@ -3454,6 +3512,38 @@ fn gateway_note_body(main_content: &str, bech32: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_ndb::{build_note, ingest, temp_ndb};
+
+    /// `nostr:` mentions in an about link like a note's: a known profile by
+    /// name even when glued to an emoji, an unknown one abbreviated, and
+    /// anything that doesn't decode left as text.
+    #[tokio::test]
+    async fn about_links_nostr_mentions() {
+        let ndb = temp_ndb("about-mentions");
+        let alice = build_note(&[3u8; 32], 0, r#"{"name":"alice"}"#, 1_700_000_000, &[]);
+        ingest(&ndb, &[alice.clone()]).await;
+        let alice_npub = PublicKey::from_slice(alice.pubkey())
+            .unwrap()
+            .to_bech32()
+            .unwrap();
+        // Nobody nostrdb has a profile for.
+        let bob_npub = nostr_sdk::Keys::generate()
+            .public_key()
+            .to_bech32()
+            .unwrap();
+
+        let about = format!("I <3 zaps\n💍nostr:{alice_npub}\nsee nostr:{bob_npub}, or nostr:nope");
+        let txn = Transaction::new(&ndb).unwrap();
+        let html = about_html(&ndb, &txn, &about);
+
+        assert_eq!(
+            html,
+            format!(
+                r#"I &lt;3 zaps<br/>💍<a href="/{alice_npub}">@alice</a><br/>see <a href="/{bob_npub}">@{bob}</a>, or nostr:nope"#,
+                bob = abbrev_str(&bob_npub),
+            )
+        );
+    }
 
     /// Before the owner's kind 0 syncs, the site is named by their
     /// abbreviated npub, never the "nostrich" placeholder.

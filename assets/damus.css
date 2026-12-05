@@ -1468,13 +1468,6 @@ body.nc-personal .damus-card {
   text-decoration: none;
 }
 
-.nc-nav-link-active,
-.nc-nav-link-active:hover {
-  background: var(--nc-accent-soft);
-  color: var(--damus-accent);
-  font-weight: 700;
-}
-
 .nc-nav-icon {
   display: inline-flex;
   width: 18px;

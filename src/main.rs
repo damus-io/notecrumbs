@@ -652,9 +652,13 @@ async fn serve_path(app: &Notecrumbs, target: &str) -> Result<Response<Full<Byte
         }
     };
 
-    // Personal mode: the owner's notes live at their permalinks, so send
-    // HTML visitors there. Images and JSON stay on the bech32 URL.
+    // Personal mode: the owner's profile is `/` and their notes live at
+    // their permalinks, so send HTML visitors there. Images and JSON stay
+    // on the bech32 URL.
     if !is_png && !is_json {
+        if let Some(location) = owner_index(app, &nip19) {
+            return redirect(&location);
+        }
         if let Some(location) = owner_permalink(app, &render_data)? {
             return redirect(&location);
         }
@@ -777,6 +781,22 @@ async fn serve_permalink(
     }
 
     respond(app, &nip19, render_data, link.png, false).map(Some)
+}
+
+/// In personal mode, the index path when `nip19` is the owner's own npub or
+/// nprofile: `/` already shows their profile and posts. Always `None` in
+/// gateway mode.
+fn owner_index(app: &Notecrumbs, nip19: &Nip19) -> Option<String> {
+    let owner = app.config.owner()?;
+    let pubkey = match nip19 {
+        Nip19::Pubkey(pk) => pk.to_bytes(),
+        Nip19::Profile(profile) => profile.public_key.to_bytes(),
+        _ => return None,
+    };
+    (pubkey == owner.pubkey).then(|| match &owner.name {
+        Some(name) => format!("/{name}"),
+        None => "/".to_string(),
+    })
 }
 
 /// In personal mode, the encoded permalink path of a stored note by the
@@ -2173,8 +2193,8 @@ mod tests {
     ];
 
     /// `body` is a personal page of the owner named "owner": no Damus
-    /// branding, their name as the site, and their nav.
-    fn assert_personal_chrome(body: &str, owner_npub: &str, page: &str) {
+    /// branding, their name as the site, links home and to their feed.
+    fn assert_personal_chrome(body: &str, page: &str) {
         for brand in DAMUS_BRANDING {
             assert!(!body.contains(brand), "{page} carries {brand:?}");
         }
@@ -2187,10 +2207,7 @@ mod tests {
             body.contains(r#"<div class="nc-ambient" aria-hidden="true"><img src="https://example.com/banner.jpg" alt="" /></div>"#),
             "{page} ambient banner"
         );
-        for href in [
-            "https://example.com/feed.xml".to_string(),
-            format!("https://example.com/{owner_npub}"),
-        ] {
+        for href in ["https://example.com/", "https://example.com/feed.xml"] {
             assert!(
                 body.contains(&format!(r#"href="{href}""#)),
                 "{page} links {href}"
@@ -2330,7 +2347,7 @@ mod tests {
 
         // Every page wears the owner's chrome, not the gateway's.
         let owner_npub = owner.public_key().to_bech32().unwrap();
-        assert_personal_chrome(&body, &owner_npub, "/");
+        assert_personal_chrome(&body, "/");
         assert!(body.contains("<title>owner</title>"));
         assert!(body.contains(r#"class="nc-masthead""#));
         // The journal heads the day's posts with their permalink date.
@@ -2345,23 +2362,26 @@ mod tests {
         assert!(body.contains(&format!(
             r#"<link rel="canonical" href="{base}{first_path}" />"#
         )));
-        assert_personal_chrome(&body, &owner_npub, "permalink");
+        assert_personal_chrome(&body, "permalink");
         assert!(body.contains("<title>First post on the blog · owner</title>"));
 
         let resp = serve_path(&app, &article_path).await.expect("article");
         assert_eq!(resp.status(), StatusCode::OK);
         let body = body_string(resp).await;
-        assert_personal_chrome(&body, &owner_npub, "article");
+        assert_personal_chrome(&body, "article");
         assert!(body.contains("<title>My Article · owner</title>"));
 
-        // The owner's profile page.
-        let resp = serve_path(&app, &format!("/{owner_npub}"))
-            .await
-            .expect("profile");
-        assert_eq!(resp.status(), StatusCode::OK);
-        let body = body_string(resp).await;
-        assert_personal_chrome(&body, &owner_npub, "profile");
-        assert!(body.contains("<title>Profile · owner</title>"));
+        // The owner's npub and nprofile are the index: `/` is their profile.
+        let nprofile = Nip19Profile::new(owner.public_key(), [])
+            .to_bech32()
+            .unwrap();
+        for bech32 in [&owner_npub, &nprofile] {
+            let resp = serve_path(&app, &format!("/{bech32}"))
+                .await
+                .expect("owner profile");
+            assert_eq!(resp.status(), StatusCode::MOVED_PERMANENTLY, "{bech32}");
+            assert_eq!(location(&resp), "/");
+        }
 
         // Wrong slug words: 301 to the canonical.
         let sid = permalink::short_id(first.id.as_bytes());
@@ -2423,7 +2443,7 @@ mod tests {
         // The stranger's reply renders, but asks not to be indexed.
         let body = note_page(&app, &stranger_reply).await;
         assert!(body.contains(NOINDEX));
-        assert_personal_chrome(&body, &owner_npub, "stranger's note");
+        assert_personal_chrome(&body, "stranger's note");
 
         assert_eq!(
             stream_calls(&app).await,

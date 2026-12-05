@@ -2162,7 +2162,7 @@ fn profile_style_page(head: &ProfileHead<'_>, body: &str) -> String {
     let theme_color = html_escape::encode_double_quoted_attribute(head.theme_color);
     format!(
         "<!DOCTYPE html>\n\
-<html lang=\"en\">\n  <head>\n    <meta charset=\"UTF-8\" />\n    <title>{page_title}</title>\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <meta name=\"description\" content=\"{description}\" />\n    {robots}\n    <link rel=\"canonical\" href=\"{canonical_url}\" />\n    {feed_link}\n    <link rel=\"preload\" href=\"/fonts/PoetsenOne-Regular.ttf\" as=\"font\" type=\"font/ttf\" crossorigin />\n    <link rel=\"stylesheet\" href=\"/damus.css?v=16\" type=\"text/css\" />\n    <meta property=\"og:title\" content=\"{title_attr}\" />\n    <meta property=\"og:description\" content=\"{description}\" />\n    <meta property=\"og:type\" content=\"{og_type}\" />\n    <meta property=\"og:url\" content=\"{canonical_url}\" />\n    <meta property=\"og:image\" content=\"{og_image}\" />\n    <meta property=\"og:image:alt\" content=\"{og_image_alt}\" />\n    <meta property=\"og:image:height\" content=\"600\" />\n    <meta property=\"og:image:width\" content=\"1200\" />\n    <meta property=\"og:image:type\" content=\"image/png\" />\n    <meta property=\"og:site_name\" content=\"{site_name}\" />\n    <meta name=\"twitter:card\" content=\"summary_large_image\" />\n    <meta name=\"twitter:title\" content=\"{title_attr}\" />\n    <meta name=\"twitter:description\" content=\"{description}\" />\n    <meta name=\"twitter:image\" content=\"{og_image}\" />\n    <meta name=\"theme-color\" content=\"{theme_color}\" />\n  </head>\n  {body}\n</html>\n",
+<html lang=\"en\">\n  <head>\n    <meta charset=\"UTF-8\" />\n    <title>{page_title}</title>\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <meta name=\"description\" content=\"{description}\" />\n    {robots}\n    <link rel=\"canonical\" href=\"{canonical_url}\" />\n    {feed_link}\n    <link rel=\"preload\" href=\"/fonts/PoetsenOne-Regular.ttf\" as=\"font\" type=\"font/ttf\" crossorigin />\n    <link rel=\"stylesheet\" href=\"/damus.css?v=17\" type=\"text/css\" />\n    <meta property=\"og:title\" content=\"{title_attr}\" />\n    <meta property=\"og:description\" content=\"{description}\" />\n    <meta property=\"og:type\" content=\"{og_type}\" />\n    <meta property=\"og:url\" content=\"{canonical_url}\" />\n    <meta property=\"og:image\" content=\"{og_image}\" />\n    <meta property=\"og:image:alt\" content=\"{og_image_alt}\" />\n    <meta property=\"og:image:height\" content=\"600\" />\n    <meta property=\"og:image:width\" content=\"1200\" />\n    <meta property=\"og:image:type\" content=\"image/png\" />\n    <meta property=\"og:site_name\" content=\"{site_name}\" />\n    <meta name=\"twitter:card\" content=\"summary_large_image\" />\n    <meta name=\"twitter:title\" content=\"{title_attr}\" />\n    <meta name=\"twitter:description\" content=\"{description}\" />\n    <meta name=\"twitter:image\" content=\"{og_image}\" />\n    <meta name=\"theme-color\" content=\"{theme_color}\" />\n  </head>\n  {body}\n</html>\n",
     )
 }
 
@@ -2269,11 +2269,12 @@ pub fn serve_profile_html(
     let owner = OwnerSite::lookup(app, &txn);
     let chrome = match &owner {
         Some(owner) => {
-            let is_owner = &owner.user.pubkey == pubkey;
-            let (label, active) = if is_owner {
-                ("Profile", PersonalNav::Profile)
+            // The router sends the owner's own npub to `/`; this is the
+            // profile of someone else seen on the site.
+            let label = if &owner.user.pubkey == pubkey {
+                "Profile"
             } else {
-                (text.display_name, PersonalNav::Other)
+                text.display_name
             };
             PageChrome {
                 page_title: owner.page_title(Some(label)),
@@ -2282,7 +2283,6 @@ pub fn serve_profile_html(
                 body: render_personal_body(
                     app,
                     owner,
-                    active,
                     "nc-profile",
                     &main_content_html,
                     LOCAL_TIME_SCRIPT,
@@ -2467,14 +2467,7 @@ pub fn serve_index_html(
             page_title: owner.page_title(None),
             site_name: owner.site_name().into_owned(),
             theme_color: PERSONAL_THEME_COLOR,
-            body: render_personal_body(
-                app,
-                owner,
-                PersonalNav::Posts,
-                "nc-index",
-                &center,
-                LOCAL_TIME_SCRIPT,
-            ),
+            body: render_personal_body(app, owner, "nc-index", &center, LOCAL_TIME_SCRIPT),
         },
         None => {
             let scripts = format!("{LOCAL_TIME_SCRIPT}{DAMUS_PLATFORM_SCRIPT}");
@@ -2517,7 +2510,6 @@ const GATEWAY_THEME_COLOR: &str = "#bd66ff";
 /// `theme-color` of personal pages: the graphite page background.
 const PERSONAL_THEME_COLOR: &str = "#101114";
 
-const ICON_PROFILE: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>"#;
 const ICON_FEED: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 11a8 8 0 0 1 8 8M5 4a15 15 0 0 1 15 15"/><circle cx="6" cy="18" r="1.5" fill="currentColor" stroke="none"/></svg>"#;
 
 /// The personal-mode owner as the site's identity: who the top bar, titles
@@ -2589,10 +2581,6 @@ impl<'a> OwnerSite<'a> {
             .unwrap_or_else(|| format!("{base_url}/assets/default_pfp.jpg"))
     }
 
-    fn profile_url(&self, base_url: &str) -> String {
-        format!("{base_url}/{}", self.npub)
-    }
-
     /// The owner's kind-0 banner URL, if set.
     fn banner(&self) -> Option<&'a str> {
         self.profile
@@ -2617,14 +2605,6 @@ struct PageChrome {
     body: String,
 }
 
-/// Which top-bar entry a personal page highlights.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PersonalNav {
-    Posts,
-    Profile,
-    Other,
-}
-
 /// The `href` for a kind-0 `website`, which is often given without a scheme.
 fn website_href(website: &str) -> String {
     if website.starts_with("http://") || website.starts_with("https://") {
@@ -2635,13 +2615,12 @@ fn website_href(website: &str) -> String {
 }
 
 /// Wraps center content in the personal-mode shell: a sticky top bar with
-/// the owner's avatar and name and their nav (posts, profile, Atom feed),
-/// one centred column, and a footer. `page_class` goes on `<body>` for
-/// page-specific styling.
+/// the owner's avatar and name (linking home, where their profile and posts
+/// are) and their Atom feed, one centred column, and a footer. `page_class`
+/// goes on `<body>` for page-specific styling.
 fn render_personal_body(
     app: &Notecrumbs,
     owner: &OwnerSite<'_>,
-    active: PersonalNav,
     page_class: &str,
     center: &str,
     scripts: &str,
@@ -2649,20 +2628,9 @@ fn render_personal_body(
     let base_url = &app.config.base_url;
     let attr = |s: &str| html_escape::encode_double_quoted_attribute(s).into_owned();
     let home = attr(&app.config.index_url(owner.user));
-    let profile = attr(&owner.profile_url(base_url));
     let feed = attr(&app.config.feed_url(owner.user));
     let avatar = attr(&owner.avatar_url(base_url));
     let name = html_escape::encode_text(&owner.site_name()).into_owned();
-    let link = |entry: PersonalNav, href: &str, icon: &str, label: &str| {
-        let (class, current) = if entry == active {
-            (" nc-nav-link-active", r#" aria-current="page""#)
-        } else {
-            ("", "")
-        };
-        format!(
-            r#"<a class="nc-nav-link{class}" href="{href}"{current}><span class="nc-nav-icon" aria-hidden="true">{icon}</span><span class="nc-nav-label">{label}</span></a>"#
-        )
-    };
     // The owner's banner (or avatar), blurred into a fixed backdrop so the
     // whole site takes on their colours.
     let ambient = owner
@@ -2674,9 +2642,6 @@ fn render_personal_body(
             )
         })
         .unwrap_or_default();
-    let posts_link = link(PersonalNav::Posts, &home, ICON_HOME, "Posts");
-    let profile_link = link(PersonalNav::Profile, &profile, ICON_PROFILE, "Profile");
-    let feed_link = link(PersonalNav::Other, &feed, ICON_FEED, "Feed");
     format!(
         r#"<body class="damus-shell-body nc-personal {page_class}">
     {ambient}
@@ -2687,9 +2652,7 @@ fn render_personal_body(
           <span class="nc-brand-name">{name}</span>
         </a>
         <nav class="nc-nav" aria-label="Primary">
-          {posts_link}
-          {profile_link}
-          {feed_link}
+          <a class="nc-nav-link" href="{feed}"><span class="nc-nav-icon" aria-hidden="true">{feed_icon}</span><span class="nc-nav-label">Feed</span></a>
         </nav>
       </div>
     </header>
@@ -2704,13 +2667,12 @@ fn render_personal_body(
       <div class="nc-footer-links">
         <a href="{feed}">Atom feed</a>
         <span aria-hidden="true">·</span>
-        <a href="{profile}">Profile</a>
-        <span aria-hidden="true">·</span>
         <a href="https://github.com/damus-io/notecrumbs" target="_blank" rel="noopener noreferrer">Rendered by notecrumbs</a>
       </div>
     </footer>
 {scripts}
-  </body>"#
+  </body>"#,
+        feed_icon = ICON_FEED,
     )
 }
 
@@ -3138,7 +3100,7 @@ pub fn serve_home_feed(app: &Notecrumbs) -> Result<Response<Full<Bytes>>, Error>
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="description" content="{description}" />
     <link rel="preload" href="/fonts/PoetsenOne-Regular.ttf" as="font" type="font/ttf" crossorigin />
-    <link rel="stylesheet" href="/damus.css?v=16" type="text/css" />
+    <link rel="stylesheet" href="/damus.css?v=17" type="text/css" />
     <meta property="og:title" content="{og_title}" />
     <meta property="og:description" content="{description}" />
     <meta property="og:type" content="website" />
@@ -3368,11 +3330,6 @@ pub fn serve_note_html(
             } else {
                 &og_description_raw
             };
-            let active = if &owner.user.pubkey == note.pubkey() {
-                PersonalNav::Posts
-            } else {
-                PersonalNav::Other
-            };
             let center = format!(
                 r#"<a class="nc-back" href="{home}"><span aria-hidden="true">←</span> All posts</a>
         <div class="nc-note">{main_content_html}</div>"#,
@@ -3383,14 +3340,7 @@ pub fn serve_note_html(
                 page_title: owner.page_title(Some(label)),
                 site_name: owner.site_name().into_owned(),
                 theme_color: PERSONAL_THEME_COLOR,
-                body: render_personal_body(
-                    app,
-                    owner,
-                    active,
-                    "nc-note-page",
-                    &center,
-                    LOCAL_TIME_SCRIPT,
-                ),
+                body: render_personal_body(app, owner, "nc-note-page", &center, LOCAL_TIME_SCRIPT),
             }
         }
         None => PageChrome {
@@ -3436,7 +3386,7 @@ pub fn serve_note_html(
     <link rel="canonical" href="{canonical_url}" />
     {feed_link}
     <link rel="preload" href="/fonts/PoetsenOne-Regular.ttf" as="font" type="font/ttf" crossorigin />
-    <link rel="stylesheet" href="/damus.css?v=16" type="text/css" />
+    <link rel="stylesheet" href="/damus.css?v=17" type="text/css" />
     <meta property="og:title" content="{og_title}" />
     <meta property="og:description" content="{og_description}" />
     <meta property="og:type" content="{og_type}" />

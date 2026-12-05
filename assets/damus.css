@@ -2014,44 +2014,43 @@ body.nc-personal .damus-note-avatar {
   }
 }
 
-/* A profile mention in a bio: their avatar and name in a pill. Shared by
-   the gateway profile card and the personal masthead, so it uses only the
-   theme tokens. */
+/* A profile mention: their avatar and name in a pill, in bios and notes.
+   It is a plain inline box, not inline-flex: vertical padding and borders
+   on an inline box don't grow the line, and the avatar is no taller than
+   the text, so the pill sits in the text's own line height without
+   pushing lines apart. Uses only the theme tokens, so it fits both the
+   gateway and personal designs. */
 .damus-mention-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 2px 10px 2px 2px;
-  margin: 0 2px;
+  display: inline;
+  padding: 0.12em 0.55em 0.12em 0.18em;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.08);
-  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12);
   color: var(--damus-text);
-  font-family: var(--damus-font);
   font-weight: 600;
-  font-size: 0.9em;
-  line-height: 1.4;
-  vertical-align: baseline;
-  transition: border-color 160ms ease, background 160ms ease;
+  white-space: nowrap;
+  transition: box-shadow 160ms ease, background 160ms ease;
 }
 
 .damus-mention-chip:hover {
-  border-color: var(--damus-accent);
+  box-shadow: inset 0 0 0 1px var(--damus-accent);
   background: rgba(255, 255, 255, 0.12);
   color: #ffffff;
   text-decoration: none;
 }
 
 /* Beats `.damus-note-body img`, which gives note images margins and a
-   shadow; the avatar scales with the text around it. */
+   shadow. 1em tall, dropped by its share of the descender, so it spans
+   the text's ascent-to-descent and never the line's. */
 .damus-mention-chip img,
 .damus-note-body .damus-mention-chip img {
-  width: 1.4em;
-  height: 1.4em;
-  margin: 0;
+  display: inline;
+  width: 1em;
+  height: 1em;
+  margin: 0 0.3em 0 0;
+  vertical-align: -0.14em;
   border-radius: 50%;
   box-shadow: none;
   object-fit: cover;
-  flex-shrink: 0;
   background: rgba(255, 255, 255, 0.1);
 }

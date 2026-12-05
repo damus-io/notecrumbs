@@ -2159,6 +2159,105 @@ mod tests {
         assert_eq!(entries.last().unwrap().0, "n5");
     }
 
+    // ---- site chrome: Damus on the gateway, the owner in personal mode ----
+
+    /// Strings only the Damus gateway chrome carries.
+    const DAMUS_BRANDING: &[&str] = &[
+        "Open in Damus",
+        "logo_icon.png",
+        r#"og:site_name" content="Damus""#,
+        "@damus<",
+        "#bd66ff",
+        "data-damus-cta",
+        "apps.apple.com",
+    ];
+
+    /// `body` is a personal page of the owner named "owner": no Damus
+    /// branding, their name as the site, and their nav.
+    fn assert_personal_chrome(body: &str, owner_npub: &str, page: &str) {
+        for brand in DAMUS_BRANDING {
+            assert!(!body.contains(brand), "{page} carries {brand:?}");
+        }
+        assert!(
+            body.contains(r#"<meta property="og:site_name" content="owner" />"#),
+            "{page} site name"
+        );
+        assert!(body.contains("nc-personal"), "{page} body class");
+        for href in [
+            "https://example.com/feed.xml".to_string(),
+            format!("https://example.com/{owner_npub}"),
+        ] {
+            assert!(
+                body.contains(&format!(r#"href="{href}""#)),
+                "{page} links {href}"
+            );
+        }
+    }
+
+    /// Gateway pages keep the Damus chrome: logo, CTA, site name and colour.
+    #[tokio::test]
+    async fn gateway_pages_keep_damus_branding() {
+        let jb55 = Keys::generate();
+        let users = vec![IndexedUser {
+            name: Some("jb55".to_string()),
+            pubkey: jb55.public_key().to_bytes(),
+        }];
+        let app = test_app_with_users(Mode::Gateway, "gateway-branding", users).await;
+        let metadata = EventBuilder::metadata(&Metadata::new().name("jb55"))
+            .sign_with_keys(&jb55)
+            .expect("sign metadata");
+        let note = sign_note(&jb55, "Hello gateway world", NOON_JAN_1_2024);
+        ingest(&app, &metadata).await;
+        ingest(&app, &note).await;
+
+        let home = body_string(serve_path(&app, "/").await.expect("/")).await;
+        let index = body_string(serve_path(&app, "/jb55").await.expect("/jb55")).await;
+        let key = {
+            let txn = Transaction::new(&app.ndb).unwrap();
+            app.ndb
+                .get_profilekey_by_pubkey(&txn, &jb55.public_key().to_bytes())
+                .unwrap()
+        };
+        let profile = body_string(
+            html::serve_profile_html(
+                &app,
+                &Nip19::Pubkey(jb55.public_key()),
+                Some(&ProfileRenderData::Profile(key)),
+            )
+            .expect("profile html"),
+        )
+        .await;
+        let note = note_page(&app, &note).await;
+
+        for (page, body) in [
+            ("/", &home),
+            ("/jb55", &index),
+            ("profile", &profile),
+            ("note", &note),
+        ] {
+            for brand in [
+                "Open in Damus",
+                "logo_icon.png",
+                r#"og:site_name" content="Damus""#,
+                "#bd66ff",
+            ] {
+                assert!(body.contains(brand), "{page} lost {brand:?}");
+            }
+            assert!(
+                !body.contains("nc-personal"),
+                "{page} wears personal chrome"
+            );
+        }
+        for (page, body) in [("/", &home), ("/jb55", &index), ("profile", &profile)] {
+            assert!(
+                body.contains("damus-nav-account"),
+                "{page} lost the account chip"
+            );
+        }
+        assert!(note.contains("damus-logo-link"));
+        assert!(profile.contains("<title>jb55 on nostr</title>"));
+    }
+
     // ---- end to end: personal mode ----
 
     /// Every route personal mode serves, against one seeded database: the
@@ -2169,9 +2268,13 @@ mod tests {
         let (app, owner) = personal_app_with_owner("personal-e2e").await;
         let stranger = Keys::generate();
 
-        let profile = EventBuilder::metadata(&Metadata::new().name("owner"))
-            .sign_with_keys(&owner)
-            .expect("sign metadata");
+        let profile = EventBuilder::metadata(
+            &Metadata::new()
+                .name("owner")
+                .banner(Url::parse("https://example.com/banner.jpg").unwrap()),
+        )
+        .sign_with_keys(&owner)
+        .expect("sign metadata");
         let first = sign_note(&owner, "First post on the blog", NOON_JAN_1_2024);
         let second = sign_note(&owner, "Second post on the blog", NOON_JAN_1_2024 + 3600);
         let reply = EventBuilder::text_note("an owner reply")
@@ -2221,12 +2324,37 @@ mod tests {
             r#"<link rel="alternate" type="application/atom+xml" title="owner" href="{base}/feed.xml" />"#
         )));
 
+        // Every page wears the owner's chrome, not the gateway's.
+        let owner_npub = owner.public_key().to_bech32().unwrap();
+        assert_personal_chrome(&body, &owner_npub, "/");
+        assert!(body.contains("<title>owner</title>"));
+        assert!(body.contains(r#"class="nc-masthead""#));
+        assert!(body.contains(r#"<img src="https://example.com/banner.jpg" alt="" />"#));
+
         // A permalink is its own canonical.
         let resp = serve_path(&app, &first_path).await.expect("permalink");
         assert_eq!(resp.status(), StatusCode::OK);
-        assert!(body_string(resp).await.contains(&format!(
+        let body = body_string(resp).await;
+        assert!(body.contains(&format!(
             r#"<link rel="canonical" href="{base}{first_path}" />"#
         )));
+        assert_personal_chrome(&body, &owner_npub, "permalink");
+        assert!(body.contains("<title>First post on the blog · owner</title>"));
+
+        let resp = serve_path(&app, &article_path).await.expect("article");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_string(resp).await;
+        assert_personal_chrome(&body, &owner_npub, "article");
+        assert!(body.contains("<title>My Article · owner</title>"));
+
+        // The owner's profile page.
+        let resp = serve_path(&app, &format!("/{owner_npub}"))
+            .await
+            .expect("profile");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_string(resp).await;
+        assert_personal_chrome(&body, &owner_npub, "profile");
+        assert!(body.contains("<title>Profile · owner</title>"));
 
         // Wrong slug words: 301 to the canonical.
         let sid = permalink::short_id(first.id.as_bytes());
@@ -2286,7 +2414,9 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
         // The stranger's reply renders, but asks not to be indexed.
-        assert!(note_page(&app, &stranger_reply).await.contains(NOINDEX));
+        let body = note_page(&app, &stranger_reply).await;
+        assert!(body.contains(NOINDEX));
+        assert_personal_chrome(&body, &owner_npub, "stranger's note");
 
         assert_eq!(
             stream_calls(&app).await,

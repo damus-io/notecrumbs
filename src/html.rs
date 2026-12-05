@@ -2021,11 +2021,7 @@ fn build_profile_card_html(
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        let href = if website.starts_with("http://") || website.starts_with("https://") {
-            website.to_owned()
-        } else {
-            format!("https://{website}")
-        };
+        let href = website_href(website);
         let href_attr = html_escape::encode_double_quoted_attribute(&href).into_owned();
         let text_html = html_escape::encode_text(website).into_owned();
         let _ = write!(
@@ -2135,6 +2131,10 @@ struct ProfileHead<'a> {
     feed_link: &'a str,
     /// Ask search engines not to index the page (see `Config::noindex`).
     noindex: bool,
+    /// `og:site_name`: "Damus" on the gateway, the owner in personal mode.
+    site_name: &'a str,
+    /// The `theme-color` browsers tint their UI with.
+    theme_color: &'a str,
 }
 
 /// The robots `<meta>` for a page that shouldn't be indexed, or empty.
@@ -2158,9 +2158,11 @@ fn profile_style_page(head: &ProfileHead<'_>, body: &str) -> String {
     let og_image_alt = html_escape::encode_double_quoted_attribute(head.og_image_alt);
     let feed_link = head.feed_link;
     let robots = robots_meta(head.noindex);
+    let site_name = html_escape::encode_double_quoted_attribute(head.site_name);
+    let theme_color = html_escape::encode_double_quoted_attribute(head.theme_color);
     format!(
         "<!DOCTYPE html>\n\
-<html lang=\"en\">\n  <head>\n    <meta charset=\"UTF-8\" />\n    <title>{page_title}</title>\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <meta name=\"description\" content=\"{description}\" />\n    {robots}\n    <link rel=\"canonical\" href=\"{canonical_url}\" />\n    {feed_link}\n    <link rel=\"preload\" href=\"/fonts/PoetsenOne-Regular.ttf\" as=\"font\" type=\"font/ttf\" crossorigin />\n    <link rel=\"stylesheet\" href=\"/damus.css?v=13\" type=\"text/css\" />\n    <meta property=\"og:title\" content=\"{title_attr}\" />\n    <meta property=\"og:description\" content=\"{description}\" />\n    <meta property=\"og:type\" content=\"{og_type}\" />\n    <meta property=\"og:url\" content=\"{canonical_url}\" />\n    <meta property=\"og:image\" content=\"{og_image}\" />\n    <meta property=\"og:image:alt\" content=\"{og_image_alt}\" />\n    <meta property=\"og:image:height\" content=\"600\" />\n    <meta property=\"og:image:width\" content=\"1200\" />\n    <meta property=\"og:image:type\" content=\"image/png\" />\n    <meta property=\"og:site_name\" content=\"Damus\" />\n    <meta name=\"twitter:card\" content=\"summary_large_image\" />\n    <meta name=\"twitter:title\" content=\"{title_attr}\" />\n    <meta name=\"twitter:description\" content=\"{description}\" />\n    <meta name=\"twitter:image\" content=\"{og_image}\" />\n    <meta name=\"theme-color\" content=\"#bd66ff\" />\n  </head>\n  {body}\n</html>\n",
+<html lang=\"en\">\n  <head>\n    <meta charset=\"UTF-8\" />\n    <title>{page_title}</title>\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <meta name=\"description\" content=\"{description}\" />\n    {robots}\n    <link rel=\"canonical\" href=\"{canonical_url}\" />\n    {feed_link}\n    <link rel=\"preload\" href=\"/fonts/PoetsenOne-Regular.ttf\" as=\"font\" type=\"font/ttf\" crossorigin />\n    <link rel=\"stylesheet\" href=\"/damus.css?v=14\" type=\"text/css\" />\n    <meta property=\"og:title\" content=\"{title_attr}\" />\n    <meta property=\"og:description\" content=\"{description}\" />\n    <meta property=\"og:type\" content=\"{og_type}\" />\n    <meta property=\"og:url\" content=\"{canonical_url}\" />\n    <meta property=\"og:image\" content=\"{og_image}\" />\n    <meta property=\"og:image:alt\" content=\"{og_image_alt}\" />\n    <meta property=\"og:image:height\" content=\"600\" />\n    <meta property=\"og:image:width\" content=\"1200\" />\n    <meta property=\"og:image:type\" content=\"image/png\" />\n    <meta property=\"og:site_name\" content=\"{site_name}\" />\n    <meta name=\"twitter:card\" content=\"summary_large_image\" />\n    <meta name=\"twitter:title\" content=\"{title_attr}\" />\n    <meta name=\"twitter:description\" content=\"{description}\" />\n    <meta name=\"twitter:image\" content=\"{og_image}\" />\n    <meta name=\"theme-color\" content=\"{theme_color}\" />\n  </head>\n  {body}\n</html>\n",
     )
 }
 
@@ -2256,7 +2258,6 @@ pub fn serve_profile_html(
     } else {
         text.about.to_string()
     };
-    let page_title = format!("{} on nostr", text.display_name);
     let og_image_alt = format!("{}: {}", text.display_name, og_description);
     let feed_link = app
         .config
@@ -2265,20 +2266,51 @@ pub fn serve_profile_html(
         .unwrap_or_default();
 
     let main_content_html = format!("{card_html}\n            {recent_notes_html}");
-    let scripts = format!("{LOCAL_TIME_SCRIPT}{DAMUS_PLATFORM_SCRIPT}");
-    let cta_url = format!("nostr:{bech32}");
-    let body = render_shell_body(
-        &base_url,
-        false,
-        &cta_url,
-        false,
-        &main_content_html,
-        &scripts,
-    );
+    let owner = OwnerSite::lookup(app, &txn);
+    let chrome = match &owner {
+        Some(owner) => {
+            let is_owner = &owner.user.pubkey == pubkey;
+            let (label, active) = if is_owner {
+                ("Profile", PersonalNav::Profile)
+            } else {
+                (text.display_name, PersonalNav::Other)
+            };
+            PageChrome {
+                page_title: owner.page_title(Some(label)),
+                site_name: owner.site_name().into_owned(),
+                theme_color: PERSONAL_THEME_COLOR,
+                body: render_personal_body(
+                    app,
+                    owner,
+                    active,
+                    "nc-profile",
+                    &main_content_html,
+                    LOCAL_TIME_SCRIPT,
+                ),
+            }
+        }
+        None => {
+            let scripts = format!("{LOCAL_TIME_SCRIPT}{DAMUS_PLATFORM_SCRIPT}");
+            let cta_url = format!("nostr:{bech32}");
+            PageChrome {
+                page_title: format!("{} on nostr", text.display_name),
+                site_name: GATEWAY_SITE_NAME.to_string(),
+                theme_color: GATEWAY_THEME_COLOR,
+                body: render_shell_body(
+                    &base_url,
+                    false,
+                    &cta_url,
+                    false,
+                    &main_content_html,
+                    &scripts,
+                ),
+            }
+        }
+    };
 
     let page = profile_style_page(
         &ProfileHead {
-            page_title: &page_title,
+            page_title: &chrome.page_title,
             description: &og_description,
             canonical_url: &canonical_url,
             og_type: "profile",
@@ -2286,8 +2318,10 @@ pub fn serve_profile_html(
             og_image_alt: &og_image_alt,
             feed_link: &feed_link,
             noindex: app.config.noindex(pubkey),
+            site_name: &chrome.site_name,
+            theme_color: chrome.theme_color,
         },
-        &body,
+        &chrome.body,
     );
 
     Ok(Response::builder()
@@ -2368,7 +2402,12 @@ pub fn serve_index_html(
     let profile = profile_rec.as_ref().and_then(|r| r.record().profile());
     let text = ProfileText::new(profile);
 
-    let card_html = build_profile_card_html(&app.ndb, &txn, profile, &user.pubkey);
+    // Personal mode's index is the owner's blog front page.
+    let owner = OwnerSite::lookup(app, &txn).filter(|owner| owner.user.pubkey == user.pubkey);
+    let header_html = match &owner {
+        Some(owner) => build_owner_masthead_html(owner, &base_url),
+        None => build_profile_card_html(&app.ndb, &txn, profile, &user.pubkey),
+    };
 
     let page = index_page::index_page(&app.ndb, &txn, &user.pubkey, before);
     let mut feed_html = String::new();
@@ -2414,18 +2453,40 @@ pub fn serve_index_html(
     };
 
     let center = format!(
-        r#"{card_html}
+        r#"{header_html}
         <section class="damus-feed">{feed_html}</section>
         {older_html}"#
     );
-    let scripts = format!("{LOCAL_TIME_SCRIPT}{DAMUS_PLATFORM_SCRIPT}");
-    let cta_url = format!("nostr:{npub}");
-    let active_home = user.name.is_none();
-    let body = render_shell_body(&base_url, active_home, &cta_url, false, &center, &scripts);
+    let chrome = match &owner {
+        Some(owner) => PageChrome {
+            page_title: owner.page_title(None),
+            site_name: owner.site_name().into_owned(),
+            theme_color: PERSONAL_THEME_COLOR,
+            body: render_personal_body(
+                app,
+                owner,
+                PersonalNav::Posts,
+                "nc-index",
+                &center,
+                LOCAL_TIME_SCRIPT,
+            ),
+        },
+        None => {
+            let scripts = format!("{LOCAL_TIME_SCRIPT}{DAMUS_PLATFORM_SCRIPT}");
+            let cta_url = format!("nostr:{npub}");
+            let active_home = user.name.is_none();
+            PageChrome {
+                page_title: text.display_name.to_string(),
+                site_name: GATEWAY_SITE_NAME.to_string(),
+                theme_color: GATEWAY_THEME_COLOR,
+                body: render_shell_body(&base_url, active_home, &cta_url, false, &center, &scripts),
+            }
+        }
+    };
 
     let html = profile_style_page(
         &ProfileHead {
-            page_title: text.display_name,
+            page_title: &chrome.page_title,
             description: &description,
             canonical_url: &canonical_url,
             og_type: "profile",
@@ -2433,14 +2494,263 @@ pub fn serve_index_html(
             og_image_alt: text.display_name,
             feed_link: &feed_link_tag(app, user, text.display_name),
             noindex: false,
+            site_name: &chrome.site_name,
+            theme_color: chrome.theme_color,
         },
-        &body,
+        &chrome.body,
     );
 
     Ok(Response::builder()
         .header(header::CONTENT_TYPE, "text/html")
         .status(StatusCode::OK)
         .body(Full::new(Bytes::from(html)))?)
+}
+
+/// `og:site_name` and `theme-color` of gateway pages.
+const GATEWAY_SITE_NAME: &str = "Damus";
+const GATEWAY_THEME_COLOR: &str = "#bd66ff";
+/// `theme-color` of personal pages: the graphite page background.
+const PERSONAL_THEME_COLOR: &str = "#101114";
+
+const ICON_PROFILE: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>"#;
+const ICON_FEED: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 11a8 8 0 0 1 8 8M5 4a15 15 0 0 1 15 15"/><circle cx="6" cy="18" r="1.5" fill="currentColor" stroke="none"/></svg>"#;
+
+/// The personal-mode owner as the site's identity: who the top bar, titles
+/// and `og:site_name` speak for. Borrows the owner's kind 0 straight from
+/// nostrdb for the life of the request's transaction.
+struct OwnerSite<'a> {
+    user: &'a IndexedUser,
+    /// `None` until the owner's kind 0 has synced.
+    profile: Option<NdbProfile<'a>>,
+    text: ProfileText<'a>,
+    npub: String,
+}
+
+impl<'a> OwnerSite<'a> {
+    fn new(user: &'a IndexedUser, profile: Option<NdbProfile<'a>>) -> Self {
+        let npub = PublicKey::from_slice(&user.pubkey)
+            .ok()
+            .and_then(|pk| pk.to_bech32().ok())
+            .unwrap_or_default();
+        OwnerSite {
+            user,
+            profile,
+            text: ProfileText::new(profile),
+            npub,
+        }
+    }
+
+    /// The owner of a personal-mode site, with their profile if nostrdb has
+    /// it. `None` in gateway mode.
+    fn lookup(app: &'a Notecrumbs, txn: &'a Transaction) -> Option<Self> {
+        let user = app.config.owner()?;
+        let profile = app
+            .ndb
+            .get_profile_by_pubkey(txn, &user.pubkey)
+            .ok()
+            .and_then(|rec| rec.record().profile());
+        Some(OwnerSite::new(user, profile))
+    }
+
+    /// The site's name: the owner's display name, or their abbreviated npub
+    /// until their profile syncs (never the "nostrich" placeholder).
+    fn site_name(&self) -> std::borrow::Cow<'a, str> {
+        if self.profile.is_some() {
+            return self.text.display_name.into();
+        }
+        // An npub is ASCII, so byte slicing is safe.
+        let npub = &self.npub;
+        if npub.len() > 14 {
+            format!("{}…{}", &npub[..10], &npub[npub.len() - 4..]).into()
+        } else {
+            npub.clone().into()
+        }
+    }
+
+    /// A page title: `page · site`, or just the site name for the index.
+    fn page_title(&self, page: Option<&str>) -> String {
+        let site = self.site_name();
+        match page.map(str::trim).filter(|page| !page.is_empty()) {
+            Some(page) => format!("{page} · {site}"),
+            None => site.into_owned(),
+        }
+    }
+
+    /// The owner's avatar URL, or the bundled default.
+    fn avatar_url(&self, base_url: &str) -> String {
+        self.text
+            .picture
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("{base_url}/assets/default_pfp.jpg"))
+    }
+
+    fn profile_url(&self, base_url: &str) -> String {
+        format!("{base_url}/{}", self.npub)
+    }
+}
+
+/// What a page wears around its content: its title, `og:site_name`,
+/// `theme-color` and the whole `<body>`.
+struct PageChrome {
+    page_title: String,
+    site_name: String,
+    theme_color: &'static str,
+    body: String,
+}
+
+/// Which top-bar entry a personal page highlights.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PersonalNav {
+    Posts,
+    Profile,
+    Other,
+}
+
+/// The `href` for a kind-0 `website`, which is often given without a scheme.
+fn website_href(website: &str) -> String {
+    if website.starts_with("http://") || website.starts_with("https://") {
+        website.to_owned()
+    } else {
+        format!("https://{website}")
+    }
+}
+
+/// Wraps center content in the personal-mode shell: a sticky top bar with
+/// the owner's avatar and name and their nav (posts, profile, Atom feed),
+/// one centred column, and a footer. `page_class` goes on `<body>` for
+/// page-specific styling.
+fn render_personal_body(
+    app: &Notecrumbs,
+    owner: &OwnerSite<'_>,
+    active: PersonalNav,
+    page_class: &str,
+    center: &str,
+    scripts: &str,
+) -> String {
+    let base_url = &app.config.base_url;
+    let attr = |s: &str| html_escape::encode_double_quoted_attribute(s).into_owned();
+    let home = attr(&app.config.index_url(owner.user));
+    let profile = attr(&owner.profile_url(base_url));
+    let feed = attr(&app.config.feed_url(owner.user));
+    let avatar = attr(&owner.avatar_url(base_url));
+    let name = html_escape::encode_text(&owner.site_name()).into_owned();
+    let link = |entry: PersonalNav, href: &str, icon: &str, label: &str| {
+        let (class, current) = if entry == active {
+            (" nc-nav-link-active", r#" aria-current="page""#)
+        } else {
+            ("", "")
+        };
+        format!(
+            r#"<a class="nc-nav-link{class}" href="{href}"{current}><span class="nc-nav-icon" aria-hidden="true">{icon}</span><span class="nc-nav-label">{label}</span></a>"#
+        )
+    };
+    let posts_link = link(PersonalNav::Posts, &home, ICON_HOME, "Posts");
+    let profile_link = link(PersonalNav::Profile, &profile, ICON_PROFILE, "Profile");
+    let feed_link = link(PersonalNav::Other, &feed, ICON_FEED, "Feed");
+    format!(
+        r#"<body class="damus-shell-body nc-personal {page_class}">
+    <header class="nc-topbar">
+      <div class="nc-topbar-inner">
+        <a class="nc-brand" href="{home}">
+          <img class="nc-brand-avatar" src="{avatar}" alt="" width="32" height="32" />
+          <span class="nc-brand-name">{name}</span>
+        </a>
+        <nav class="nc-nav" aria-label="Primary">
+          {posts_link}
+          {profile_link}
+          {feed_link}
+        </nav>
+      </div>
+    </header>
+    <main class="nc-main">
+{center}
+    </main>
+    <footer class="nc-footer">
+      <a href="{home}">{name}</a>
+      <span aria-hidden="true">·</span>
+      <a href="{feed}">Atom feed</a>
+      <span aria-hidden="true">·</span>
+      <a href="https://github.com/damus-io/notecrumbs" target="_blank" rel="noopener noreferrer">Rendered by notecrumbs</a>
+    </footer>
+{scripts}
+  </body>"#
+    )
+}
+
+/// The top of the personal index: the owner's banner, avatar, name, handle,
+/// website, NIP-05 and about, in place of the gateway's full profile card.
+fn build_owner_masthead_html(owner: &OwnerSite<'_>, base_url: &str) -> String {
+    let attr = |s: &str| html_escape::encode_double_quoted_attribute(s).into_owned();
+    fn nonblank(s: Option<&str>) -> Option<&str> {
+        s.map(str::trim).filter(|s| !s.is_empty())
+    }
+    let profile = owner.profile;
+
+    let banner_html = match nonblank(profile.and_then(|p| p.banner())) {
+        Some(banner) => format!(
+            r#"<div class="nc-masthead-banner"><img src="{}" alt="" /></div>"#,
+            attr(banner)
+        ),
+        None => r#"<div class="nc-masthead-banner nc-masthead-banner-empty"></div>"#.to_string(),
+    };
+
+    let mut meta = Vec::new();
+    if profile.is_some() {
+        meta.push(format!(
+            r#"<span class="nc-masthead-handle">@{}</span>"#,
+            html_escape::encode_text(owner.text.username)
+        ));
+    }
+    if let Some(website) = nonblank(profile.and_then(|p| p.website())) {
+        let shown = website
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/');
+        meta.push(format!(
+            r#"<a href="{}" rel="me noopener noreferrer" target="_blank">{}</a>"#,
+            attr(&website_href(website)),
+            html_escape::encode_text(shown)
+        ));
+    }
+    if let Some(nip05) = nonblank(profile.and_then(|p| p.nip05())) {
+        // `_@domain` is the domain's own identity; show just the domain.
+        let shown = nip05.strip_prefix("_@").unwrap_or(nip05);
+        meta.push(format!(
+            r#"<span class="nc-masthead-nip05">{}</span>"#,
+            html_escape::encode_text(shown)
+        ));
+    }
+    let meta_html = if meta.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<div class="nc-masthead-meta">{}</div>"#,
+            meta.join(r#"<span class="nc-masthead-dot" aria-hidden="true">·</span>"#)
+        )
+    };
+
+    let about_html = if owner.text.about.is_empty() {
+        String::new()
+    } else {
+        format!(
+            r#"<p class="nc-masthead-about">{}</p>"#,
+            html_escape::encode_text(owner.text.about).replace('\n', "<br/>")
+        )
+    };
+
+    format!(
+        r#"<header class="nc-masthead">
+          {banner_html}
+          <div class="nc-masthead-body">
+            <img class="nc-masthead-avatar" src="{avatar}" alt="" width="96" height="96" />
+            <h1 class="nc-masthead-name">{name}</h1>
+            {meta_html}
+            {about_html}
+          </div>
+        </header>"#,
+        avatar = attr(&owner.avatar_url(base_url)),
+        name = html_escape::encode_text(&owner.site_name()),
+    )
 }
 
 /// Renders the x.com-style left navigation rail shared by the home feed and
@@ -2731,7 +3041,7 @@ pub fn serve_home_feed(app: &Notecrumbs) -> Result<Response<Full<Bytes>>, Error>
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="description" content="{description}" />
     <link rel="preload" href="/fonts/PoetsenOne-Regular.ttf" as="font" type="font/ttf" crossorigin />
-    <link rel="stylesheet" href="/damus.css?v=13" type="text/css" />
+    <link rel="stylesheet" href="/damus.css?v=14" type="text/css" />
     <meta property="og:title" content="{og_title}" />
     <meta property="og:description" content="{description}" />
     <meta property="og:type" content="website" />
@@ -2951,14 +3261,52 @@ pub fn serve_note_html(
         og_image_url_raw = fallback_image_url;
     }
 
-    let page_title_text = format!("{} on nostr", display_title_raw);
+    let owner = OwnerSite::lookup(app, &txn);
+    let chrome = match &owner {
+        Some(owner) => {
+            // Articles and highlights have a title; a plain note is named by
+            // its opening words.
+            let label = if matches!(note.kind(), 30023 | 30024 | 9802) {
+                &display_title_raw
+            } else {
+                &og_description_raw
+            };
+            let active = if &owner.user.pubkey == note.pubkey() {
+                PersonalNav::Posts
+            } else {
+                PersonalNav::Other
+            };
+            let center = format!(r#"<div class="nc-note">{main_content_html}</div>"#);
+            PageChrome {
+                page_title: owner.page_title(Some(label)),
+                site_name: owner.site_name().into_owned(),
+                theme_color: PERSONAL_THEME_COLOR,
+                body: render_personal_body(
+                    app,
+                    owner,
+                    active,
+                    "nc-note-page",
+                    &center,
+                    LOCAL_TIME_SCRIPT,
+                ),
+            }
+        }
+        None => PageChrome {
+            page_title: format!("{} on nostr", display_title_raw),
+            site_name: GATEWAY_SITE_NAME.to_string(),
+            theme_color: GATEWAY_THEME_COLOR,
+            body: gateway_note_body(&main_content_html, &note_bech32),
+        },
+    };
+
+    let page_title_text = &chrome.page_title;
     let og_image_alt_text = format!("{}: {}", display_title_raw, og_description_raw);
 
-    let page_title_html = html_escape::encode_text(&page_title_text).into_owned();
+    let page_title_html = html_escape::encode_text(page_title_text).into_owned();
     let og_description_attr =
         html_escape::encode_double_quoted_attribute(&og_description_raw).into_owned();
     let og_image_attr = html_escape::encode_double_quoted_attribute(&og_image_url_raw).into_owned();
-    let og_title_attr = html_escape::encode_double_quoted_attribute(&page_title_text).into_owned();
+    let og_title_attr = html_escape::encode_double_quoted_attribute(page_title_text).into_owned();
     let og_image_alt_attr =
         html_escape::encode_double_quoted_attribute(&og_image_alt_text).into_owned();
     let canonical_url_attr =
@@ -2971,7 +3319,7 @@ pub fn serve_note_html(
             feed_link_tag(app, user, name)
         })
         .unwrap_or_default();
-    let scripts = format!("{LOCAL_TIME_SCRIPT}{DAMUS_PLATFORM_SCRIPT}");
+    let site_name_attr = html_escape::encode_double_quoted_attribute(&chrome.site_name);
 
     let _ = write!(
         data,
@@ -2986,7 +3334,7 @@ pub fn serve_note_html(
     <link rel="canonical" href="{canonical_url}" />
     {feed_link}
     <link rel="preload" href="/fonts/PoetsenOne-Regular.ttf" as="font" type="font/ttf" crossorigin />
-    <link rel="stylesheet" href="/damus.css?v=13" type="text/css" />
+    <link rel="stylesheet" href="/damus.css?v=14" type="text/css" />
     <meta property="og:title" content="{og_title}" />
     <meta property="og:description" content="{og_description}" />
     <meta property="og:type" content="{og_type}" />
@@ -2996,14 +3344,42 @@ pub fn serve_note_html(
     <meta property="og:image:height" content="600" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:type" content="image/png" />
-    <meta property="og:site_name" content="Damus" />
+    <meta property="og:site_name" content="{site_name}" />
     <meta name="twitter:card" content="summary_large_image" />
     <meta name="twitter:title" content="{og_title}" />
     <meta name="twitter:description" content="{og_description}" />
     <meta name="twitter:image" content="{og_image}" />
-    <meta name="theme-color" content="#bd66ff" />
+    <meta name="theme-color" content="{theme_color}" />
   </head>
-  <body>
+  {body}
+</html>
+"##,
+        page_title = page_title_html,
+        og_description = og_description_attr,
+        og_image = og_image_attr,
+        og_image_alt = og_image_alt_attr,
+        og_title = og_title_attr,
+        canonical_url = canonical_url_attr,
+        feed_link = feed_link,
+        robots = robots_meta(app.config.noindex(note.pubkey())),
+        og_type = og_type,
+        site_name = site_name_attr,
+        theme_color = chrome.theme_color,
+        body = chrome.body,
+    );
+
+    Ok(Response::builder()
+        .header(header::CONTENT_TYPE, "text/html")
+        .status(StatusCode::OK)
+        .body(Full::new(Bytes::from(data)))?)
+}
+
+/// The `<body>` of a gateway note page: the Damus logo header with its
+/// "Open in Damus" CTA, the note, and the notecrumbs footer.
+fn gateway_note_body(main_content: &str, bech32: &str) -> String {
+    let scripts = format!("{LOCAL_TIME_SCRIPT}{DAMUS_PLATFORM_SCRIPT}");
+    format!(
+        r##"<body>
     <div class="damus-app">
       <header class="damus-header">
         <a class="damus-logo-link" href="https://damus.io" target="_blank" rel="noopener noreferrer"><img class="damus-logo-image" src="/assets/logo_icon.png?v=2" alt="Damus" width="40" height="40" /></a>
@@ -3019,25 +3395,36 @@ pub fn serve_note_html(
       </footer>
     </div>
 {scripts}
-  </body>
-</html>
-"##,
-        page_title = page_title_html,
-        og_description = og_description_attr,
-        og_image = og_image_attr,
-        og_image_alt = og_image_alt_attr,
-        og_title = og_title_attr,
-        canonical_url = canonical_url_attr,
-        feed_link = feed_link,
-        robots = robots_meta(app.config.noindex(note.pubkey())),
-        og_type = og_type,
-        main_content = main_content_html,
-        bech32 = note_bech32,
-        scripts = scripts,
-    );
+  </body>"##
+    )
+}
 
-    Ok(Response::builder()
-        .header(header::CONTENT_TYPE, "text/html")
-        .status(StatusCode::OK)
-        .body(Full::new(Bytes::from(data)))?)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Before the owner's kind 0 syncs, the site is named by their
+    /// abbreviated npub, never the "nostrich" placeholder.
+    #[test]
+    fn owner_site_without_a_profile_uses_the_npub() {
+        let user = IndexedUser {
+            name: None,
+            pubkey: nostr_sdk::Keys::generate().public_key().to_bytes(),
+        };
+        let owner = OwnerSite::new(&user, None);
+        let name = owner.site_name();
+        assert!(name.starts_with("npub1"), "{name}");
+        assert!(name.contains('…'), "{name}");
+        assert_eq!(name.chars().count(), 15, "{name}");
+        assert_eq!(owner.page_title(None), name);
+        assert_eq!(owner.page_title(Some("  ")), name);
+        assert_eq!(
+            owner.page_title(Some("Profile")),
+            format!("Profile · {name}")
+        );
+        assert_eq!(
+            owner.avatar_url("https://example.com"),
+            "https://example.com/assets/default_pfp.jpg"
+        );
+    }
 }

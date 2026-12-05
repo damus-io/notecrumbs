@@ -1313,3 +1313,303 @@ a:hover {
   -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
 }
+
+/* ------------------------------------------------------------------
+   Personal mode (`--mode personal`): one person's blog. Every rule is
+   scoped under `body.nc-personal`, so gateway pages are untouched. The
+   token overrides recolour the shared note/feed/profile styles; the rest
+   is the top bar, the index masthead and the footer.
+   ------------------------------------------------------------------ */
+body.nc-personal {
+  --damus-bg: #101114;
+  --damus-gradient: radial-gradient(ellipse 80% 40% at 50% -8%, rgba(232, 161, 90, 0.07) 0%, rgba(16, 17, 20, 0) 70%);
+  --damus-card-bg: #17191e;
+  --damus-card-border: rgba(255, 255, 255, 0.07);
+  --damus-text: #ebe7e1;
+  --damus-muted: rgba(235, 231, 225, 0.58);
+  --damus-accent: #e8a15a;
+  --damus-accent-strong: #f0b77c;
+  --damus-highlight: rgba(232, 161, 90, 0.14);
+  --nc-serif: "Iowan Old Style", "Charter", "Palatino Linotype", Palatino, Georgia, serif;
+  --nc-column: 640px;
+}
+
+/* Hard-coded purples and the Damus display face, swapped for the palette */
+body.nc-personal .damus-meta-icon {
+  background: rgba(232, 161, 90, 0.14);
+}
+
+body.nc-personal .damus-article-topic {
+  background: rgba(232, 161, 90, 0.12);
+}
+
+body.nc-personal .damus-embedded-quote:hover,
+body.nc-personal .damus-reply:hover {
+  border-color: rgba(232, 161, 90, 0.35);
+}
+
+body.nc-personal .damus-embedded-quote-type {
+  background: rgba(232, 161, 90, 0.16);
+}
+
+body.nc-personal .damus-article-title,
+body.nc-personal .damus-index-article-title {
+  font-family: var(--nc-serif);
+  font-weight: 700;
+}
+
+body.nc-personal .damus-card {
+  box-shadow: 0 1px 0 rgba(255, 255, 255, 0.03) inset;
+  backdrop-filter: none;
+  border-radius: 18px;
+}
+
+/* Top bar: the owner's avatar and name, then their nav */
+.nc-topbar {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  background: rgba(16, 17, 20, 0.86);
+  backdrop-filter: blur(12px);
+  border-bottom: 1px solid var(--damus-card-border);
+}
+
+.nc-topbar-inner {
+  max-width: var(--nc-column);
+  margin: 0 auto;
+  padding: 10px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.nc-brand {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-width: 0;
+  color: var(--damus-text);
+}
+
+.nc-brand:hover {
+  color: #ffffff;
+  text-decoration: none;
+}
+
+.nc-brand-avatar {
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  object-fit: cover;
+  flex-shrink: 0;
+  background: rgba(255, 255, 255, 0.08);
+}
+
+.nc-brand-name {
+  font-family: var(--nc-serif);
+  font-size: 1.15rem;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.nc-nav {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.nc-nav-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  color: var(--damus-muted);
+  font-size: 0.95rem;
+  font-weight: 500;
+  transition: background 160ms ease, color 160ms ease;
+}
+
+.nc-nav-link:hover {
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--damus-text);
+  text-decoration: none;
+}
+
+.nc-nav-link-active {
+  color: var(--damus-text);
+  font-weight: 700;
+}
+
+.nc-nav-icon {
+  display: inline-flex;
+  width: 18px;
+  height: 18px;
+}
+
+.nc-nav-icon svg {
+  width: 18px;
+  height: 18px;
+}
+
+/* The one column every personal page uses */
+.nc-main {
+  max-width: var(--nc-column);
+  margin: 0 auto;
+  padding: 0 16px;
+  min-height: calc(100vh - 140px);
+}
+
+/* Index masthead: banner, overlapping avatar, name, meta, about */
+.nc-masthead {
+  margin: 20px 0 8px;
+  border-bottom: 1px solid var(--damus-card-border);
+  padding-bottom: 20px;
+}
+
+.nc-masthead-banner {
+  aspect-ratio: 3 / 1;
+  border-radius: 16px;
+  overflow: hidden;
+  background: linear-gradient(135deg, #1d1f25, #2a2620);
+}
+
+.nc-masthead-banner img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.nc-masthead-banner-empty {
+  aspect-ratio: 6 / 1;
+}
+
+.nc-masthead-body {
+  padding: 0 4px;
+}
+
+.nc-masthead-avatar {
+  width: 96px;
+  height: 96px;
+  border-radius: 50%;
+  object-fit: cover;
+  margin-top: -48px;
+  margin-left: 12px;
+  border: 4px solid var(--damus-bg);
+  background: var(--damus-card-bg);
+  display: block;
+  position: relative;
+}
+
+.nc-masthead-name {
+  font-family: var(--nc-serif);
+  font-size: clamp(1.9rem, 5vw, 2.4rem);
+  line-height: 1.15;
+  margin: 10px 0 4px;
+  color: #ffffff;
+}
+
+.nc-masthead-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px;
+  color: var(--damus-muted);
+  font-size: 0.95rem;
+}
+
+.nc-masthead-about {
+  margin: 14px 0 0;
+  font-size: 1.02rem;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
+}
+
+/* Index rows are all the owner's: drop the repeated avatar and name so
+   each post reads "time, then body". Article rows keep their label. */
+.nc-index .damus-feed-item {
+  padding: 18px 4px;
+}
+
+.nc-index .damus-feed-item:not(.damus-index-article) .damus-feed-avatar-link,
+.nc-index .damus-feed-item:not(.damus-index-article) .damus-feed-author,
+.nc-index .damus-feed-item:not(.damus-index-article) .damus-feed-handle,
+.nc-index .damus-feed-item:not(.damus-index-article) .damus-feed-dot {
+  display: none;
+}
+
+.nc-index .damus-index-article .damus-feed-handle {
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--damus-accent);
+}
+
+.nc-index .damus-feed-content.damus-note-body {
+  font-size: 1.04rem;
+}
+
+/* Profile and note pages: a little air above the column's first card */
+.nc-profile .nc-main > .damus-profile-card,
+.nc-note {
+  margin-top: 20px;
+}
+
+.nc-note {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+.nc-footer {
+  max-width: var(--nc-column);
+  margin: 0 auto;
+  padding: 28px 16px 40px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 8px;
+  color: var(--damus-muted);
+  font-size: 0.9rem;
+}
+
+.nc-footer a {
+  color: var(--damus-muted);
+}
+
+.nc-footer a:hover {
+  color: var(--damus-text);
+}
+
+/* Phones: the nav drops to icons */
+@media (max-width: 560px) {
+  .nc-nav-label {
+    display: none;
+  }
+
+  .nc-nav-link {
+    padding: 8px;
+  }
+
+  .nc-nav-icon,
+  .nc-nav-icon svg {
+    width: 20px;
+    height: 20px;
+  }
+
+  .nc-masthead {
+    margin-top: 12px;
+  }
+
+  .nc-masthead-avatar {
+    width: 76px;
+    height: 76px;
+    margin-top: -38px;
+  }
+}

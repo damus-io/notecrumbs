@@ -2183,6 +2183,10 @@ mod tests {
             "{page} site name"
         );
         assert!(body.contains("nc-personal"), "{page} body class");
+        assert!(
+            body.contains(r#"<div class="nc-ambient" aria-hidden="true"><img src="https://example.com/banner.jpg" alt="" /></div>"#),
+            "{page} ambient banner"
+        );
         for href in [
             "https://example.com/feed.xml".to_string(),
             format!("https://example.com/{owner_npub}"),
@@ -2329,6 +2333,9 @@ mod tests {
         assert_personal_chrome(&body, &owner_npub, "/");
         assert!(body.contains("<title>owner</title>"));
         assert!(body.contains(r#"class="nc-masthead""#));
+        // The journal heads the day's posts with their permalink date.
+        assert!(body.contains(r#"<time datetime="2024-01-01">"#));
+        assert_eq!(body.matches(r#"<section class="nc-day">"#).count(), 1);
         assert!(body.contains(r#"<img src="https://example.com/banner.jpg" alt="" />"#));
 
         // A permalink is its own canonical.

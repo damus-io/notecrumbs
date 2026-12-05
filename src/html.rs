@@ -2160,7 +2160,7 @@ fn profile_style_page(head: &ProfileHead<'_>, body: &str) -> String {
     let robots = robots_meta(head.noindex);
     format!(
         "<!DOCTYPE html>\n\
-<html lang=\"en\">\n  <head>\n    <meta charset=\"UTF-8\" />\n    <title>{page_title}</title>\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <meta name=\"description\" content=\"{description}\" />\n    {robots}\n    <link rel=\"canonical\" href=\"{canonical_url}\" />\n    {feed_link}\n    <link rel=\"preload\" href=\"/fonts/PoetsenOne-Regular.ttf\" as=\"font\" type=\"font/ttf\" crossorigin />\n    <link rel=\"stylesheet\" href=\"/damus.css?v=12\" type=\"text/css\" />\n    <meta property=\"og:title\" content=\"{title_attr}\" />\n    <meta property=\"og:description\" content=\"{description}\" />\n    <meta property=\"og:type\" content=\"{og_type}\" />\n    <meta property=\"og:url\" content=\"{canonical_url}\" />\n    <meta property=\"og:image\" content=\"{og_image}\" />\n    <meta property=\"og:image:alt\" content=\"{og_image_alt}\" />\n    <meta property=\"og:image:height\" content=\"600\" />\n    <meta property=\"og:image:width\" content=\"1200\" />\n    <meta property=\"og:image:type\" content=\"image/png\" />\n    <meta property=\"og:site_name\" content=\"Damus\" />\n    <meta name=\"twitter:card\" content=\"summary_large_image\" />\n    <meta name=\"twitter:title\" content=\"{title_attr}\" />\n    <meta name=\"twitter:description\" content=\"{description}\" />\n    <meta name=\"twitter:image\" content=\"{og_image}\" />\n    <meta name=\"theme-color\" content=\"#bd66ff\" />\n  </head>\n  {body}\n</html>\n",
+<html lang=\"en\">\n  <head>\n    <meta charset=\"UTF-8\" />\n    <title>{page_title}</title>\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <meta name=\"description\" content=\"{description}\" />\n    {robots}\n    <link rel=\"canonical\" href=\"{canonical_url}\" />\n    {feed_link}\n    <link rel=\"preload\" href=\"/fonts/PoetsenOne-Regular.ttf\" as=\"font\" type=\"font/ttf\" crossorigin />\n    <link rel=\"stylesheet\" href=\"/damus.css?v=13\" type=\"text/css\" />\n    <meta property=\"og:title\" content=\"{title_attr}\" />\n    <meta property=\"og:description\" content=\"{description}\" />\n    <meta property=\"og:type\" content=\"{og_type}\" />\n    <meta property=\"og:url\" content=\"{canonical_url}\" />\n    <meta property=\"og:image\" content=\"{og_image}\" />\n    <meta property=\"og:image:alt\" content=\"{og_image_alt}\" />\n    <meta property=\"og:image:height\" content=\"600\" />\n    <meta property=\"og:image:width\" content=\"1200\" />\n    <meta property=\"og:image:type\" content=\"image/png\" />\n    <meta property=\"og:site_name\" content=\"Damus\" />\n    <meta name=\"twitter:card\" content=\"summary_large_image\" />\n    <meta name=\"twitter:title\" content=\"{title_attr}\" />\n    <meta name=\"twitter:description\" content=\"{description}\" />\n    <meta name=\"twitter:image\" content=\"{og_image}\" />\n    <meta name=\"theme-color\" content=\"#bd66ff\" />\n  </head>\n  {body}\n</html>\n",
     )
 }
 
@@ -2731,7 +2731,7 @@ pub fn serve_home_feed(app: &Notecrumbs) -> Result<Response<Full<Bytes>>, Error>
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="description" content="{description}" />
     <link rel="preload" href="/fonts/PoetsenOne-Regular.ttf" as="font" type="font/ttf" crossorigin />
-    <link rel="stylesheet" href="/damus.css?v=12" type="text/css" />
+    <link rel="stylesheet" href="/damus.css?v=13" type="text/css" />
     <meta property="og:title" content="{og_title}" />
     <meta property="og:description" content="{description}" />
     <meta property="og:type" content="website" />
@@ -2986,7 +2986,7 @@ pub fn serve_note_html(
     <link rel="canonical" href="{canonical_url}" />
     {feed_link}
     <link rel="preload" href="/fonts/PoetsenOne-Regular.ttf" as="font" type="font/ttf" crossorigin />
-    <link rel="stylesheet" href="/damus.css?v=12" type="text/css" />
+    <link rel="stylesheet" href="/damus.css?v=13" type="text/css" />
     <meta property="og:title" content="{og_title}" />
     <meta property="og:description" content="{og_description}" />
     <meta property="og:type" content="{og_type}" />

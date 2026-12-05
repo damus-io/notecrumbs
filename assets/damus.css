@@ -879,16 +879,19 @@ a:hover {
   font-size: 0.8rem;
 }
 
-/* x.com-style app shell: left nav rail + centered feed column */
+/* x.com-style app shell: left nav rail + centered feed column. The side
+   columns share the leftover width equally, so the feed sits in the middle
+   of the screen; the nav hugs the feed from the left column and the right
+   column stays empty. A side column never gets narrower than the nav, so
+   on screens too narrow for both, the feed gives up centering first. */
 .damus-shell-body {
   margin: 0;
 }
 
 .damus-shell {
-  width: min(1000px, 100%);
-  margin: 0 auto;
+  width: 100%;
   display: grid;
-  grid-template-columns: 275px minmax(0, 600px);
+  grid-template-columns: minmax(275px, 1fr) minmax(0, 600px) minmax(0, 1fr);
   align-items: start;
 }
 
@@ -896,6 +899,8 @@ a:hover {
 .damus-nav {
   position: sticky;
   top: 0;
+  justify-self: end;
+  width: 275px;
   height: 100vh;
   padding: 8px 8px 8px 0;
 }
@@ -1212,7 +1217,11 @@ a:hover {
 /* Collapse the nav labels into an icon rail on medium screens */
 @media (max-width: 1000px) {
   .damus-shell {
-    grid-template-columns: 84px minmax(0, 600px);
+    grid-template-columns: minmax(84px, 1fr) minmax(0, 600px) minmax(0, 1fr);
+  }
+
+  .damus-nav {
+    width: 84px;
   }
 
   .damus-nav-label,
@@ -1264,6 +1273,8 @@ a:hover {
     bottom: 0;
     left: 0;
     right: 0;
+    justify-self: stretch;
+    width: auto;
     height: auto;
     padding: 0;
     background: rgba(6, 1, 20, 0.92);

@@ -29,6 +29,9 @@ struct FeedHead<'a> {
     base: &'a str,
     feed_url: &'a str,
     index_url: &'a str,
+    /// The feed's `<title>`: the author's name, or in personal mode the
+    /// site's title (see [`html::site_title`]).
+    title: &'a str,
     author: &'a str,
     subtitle: &'a str,
     updated: u64,
@@ -70,10 +73,12 @@ fn atom_feed(app: &Notecrumbs, user: &IndexedUser) -> Result<String, Error> {
     let base = format!("{}/", app.config.base_url);
     let feed_url = app.config.feed_url(user);
     let index_url = app.config.index_url(user);
+    let title = html::feed_title(&app.config, user, text.display_name);
     let head = FeedHead {
         base: &base,
         feed_url: &feed_url,
         index_url: &index_url,
+        title: &title,
         author: text.display_name,
         subtitle: text.about,
         updated: entries.iter().map(|e| e.updated).max().unwrap_or(0),
@@ -148,11 +153,11 @@ fn write_feed(xml: &mut String, head: &FeedHead, entries: &[Entry]) {
         r#"<?xml version="1.0" encoding="utf-8"?>
 <feed xmlns="http://www.w3.org/2005/Atom" xml:base="{base}">
   <id>{feed_url}</id>
-  <title>{author}</title>
+  <title>{title}</title>
 "#,
         base = xml_escape(head.base),
         feed_url = xml_escape(head.feed_url),
-        author = xml_escape(head.author),
+        title = xml_escape(head.title),
     );
     if !head.subtitle.is_empty() {
         let _ = writeln!(xml, "  <subtitle>{}</subtitle>", xml_escape(head.subtitle));
@@ -231,6 +236,7 @@ mod tests {
                 base: "https://example.com/",
                 feed_url: "https://example.com/jb55/feed.xml",
                 index_url: "https://example.com/jb55",
+                title: "Will & <friends>",
                 author: "Will & <friends>",
                 subtitle: "",
                 updated: 1_704_110_400,

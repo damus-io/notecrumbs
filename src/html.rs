@@ -2343,7 +2343,7 @@ pub fn serve_profile_html(
             };
             PageChrome {
                 page_title: owner.page_title(Some(label)),
-                site_name: owner.site_name().into_owned(),
+                site_name: owner.site_title(),
                 theme_color: PERSONAL_THEME_COLOR,
                 body: render_personal_body(
                     app,
@@ -2530,7 +2530,7 @@ pub fn serve_index_html(
     let chrome = match &owner {
         Some(owner) => PageChrome {
             page_title: owner.page_title(None),
-            site_name: owner.site_name().into_owned(),
+            site_name: owner.site_title(),
             theme_color: PERSONAL_THEME_COLOR,
             body: render_personal_body(app, owner, "nc-index", &center, LOCAL_TIME_SCRIPT),
         },
@@ -2629,12 +2629,20 @@ impl<'a> OwnerSite<'a> {
         }
     }
 
-    /// A page title: `page · site`, or just the site name for the index.
+    /// The site's title, "jb55's nostr notes": the `<title>` of the index,
+    /// `og:site_name`, and the tail of every other page title. The top bar
+    /// and masthead show [`Self::site_name`], the person.
+    fn site_title(&self) -> String {
+        site_title(&self.site_name())
+    }
+
+    /// A page title: `page · site title`, or just the site title for the
+    /// index.
     fn page_title(&self, page: Option<&str>) -> String {
-        let site = self.site_name();
+        let site = self.site_title();
         match page.map(str::trim).filter(|page| !page.is_empty()) {
             Some(page) => format!("{page} · {site}"),
-            None => site.into_owned(),
+            None => site,
         }
     }
 
@@ -2979,12 +2987,27 @@ pub(crate) fn note_body_html(ndb: &Ndb, txn: &Transaction, note: &Note) -> Strin
     String::from_utf8(body_buf).unwrap_or_default()
 }
 
+/// A personal site's title, named for its owner: "jb55's nostr notes".
+pub fn site_title(owner_name: &str) -> String {
+    format!("{owner_name}'s nostr notes")
+}
+
+/// The title of `user`'s Atom feed, given their display `name`: the site's
+/// title when `user` owns this personal site, else just their name.
+pub fn feed_title(config: &Config, user: &IndexedUser, name: &str) -> String {
+    match config.owner() {
+        Some(owner) if owner.pubkey == user.pubkey => site_title(name),
+        _ => name.to_string(),
+    }
+}
+
 /// The `<link rel="alternate">` tag pointing feed readers at `user`'s Atom
-/// feed, for the `<head>` of their index, profile and post pages.
-fn feed_link_tag(app: &Notecrumbs, user: &IndexedUser, title: &str) -> String {
+/// feed, for the `<head>` of their index, profile and post pages. `name` is
+/// the user's display name; the title is [`feed_title`].
+fn feed_link_tag(app: &Notecrumbs, user: &IndexedUser, name: &str) -> String {
     format!(
         r#"<link rel="alternate" type="application/atom+xml" title="{title}" href="{href}" />"#,
-        title = html_escape::encode_double_quoted_attribute(title),
+        title = html_escape::encode_double_quoted_attribute(&feed_title(&app.config, user, name)),
         href = html_escape::encode_double_quoted_attribute(&app.config.feed_url(user)),
     )
 }
@@ -3403,7 +3426,7 @@ pub fn serve_note_html(
             );
             PageChrome {
                 page_title: owner.page_title(Some(label)),
-                site_name: owner.site_name().into_owned(),
+                site_name: owner.site_title(),
                 theme_color: PERSONAL_THEME_COLOR,
                 body: render_personal_body(app, owner, "nc-note-page", &center, LOCAL_TIME_SCRIPT),
             }
@@ -3606,11 +3629,13 @@ mod tests {
         assert!(name.starts_with("npub1"), "{name}");
         assert!(name.contains('…'), "{name}");
         assert_eq!(name.chars().count(), 15, "{name}");
-        assert_eq!(owner.page_title(None), name);
-        assert_eq!(owner.page_title(Some("  ")), name);
+        let title = format!("{name}'s nostr notes");
+        assert_eq!(owner.site_title(), title);
+        assert_eq!(owner.page_title(None), title);
+        assert_eq!(owner.page_title(Some("  ")), title);
         assert_eq!(
             owner.page_title(Some("Profile")),
-            format!("Profile · {name}")
+            format!("Profile · {title}")
         );
         assert_eq!(
             owner.avatar_url("https://example.com"),

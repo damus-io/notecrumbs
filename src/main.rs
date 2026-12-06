@@ -2088,6 +2088,12 @@ mod tests {
         );
         let xml = body_string(resp).await;
         assert!(!xml.contains("]]>"), "{xml}");
+        // The owner's feed is titled as the site; its author is the person.
+        assert!(
+            xml.contains("<title>nostrich&apos;s nostr notes</title>"),
+            "{xml}"
+        );
+        assert!(xml.contains("<author><name>nostrich</name>"), "{xml}");
         assert!(!xml.contains("reply one") && !xml.contains("reply two"));
         assert!(xml.contains(
             r#"<link rel="self" type="application/atom+xml" href="https://example.com/feed.xml"/>"#
@@ -2117,7 +2123,7 @@ mod tests {
         }
 
         // The feed is linked from the index and from the owner's post pages.
-        let alternate = r#"<link rel="alternate" type="application/atom+xml" title="nostrich" href="https://example.com/feed.xml" />"#;
+        let alternate = r#"<link rel="alternate" type="application/atom+xml" title="nostrich's nostr notes" href="https://example.com/feed.xml" />"#;
         let resp = serve_path(&app, "/").await.expect("response");
         assert!(body_string(resp).await.contains(alternate));
         let post_path = entries[1].1.strip_prefix("https://example.com").unwrap();
@@ -2141,6 +2147,8 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let xml = body_string(resp).await;
         assert!(xml.contains("<id>https://example.com/jb55/feed.xml</id>"));
+        // A gateway feed has no owner's site: it is titled by the author.
+        assert!(xml.contains("<title>nostrich</title>"), "{xml}");
         let entries = feed_entries(&xml);
         assert_eq!(entries.len(), 4);
         for (_, link) in &entries {
@@ -2193,13 +2201,14 @@ mod tests {
     ];
 
     /// `body` is a personal page of the owner named "owner": no Damus
-    /// branding, their name as the site, links home and to their feed.
+    /// branding, "owner's nostr notes" as the site, links home and to their
+    /// feed.
     fn assert_personal_chrome(body: &str, page: &str) {
         for brand in DAMUS_BRANDING {
             assert!(!body.contains(brand), "{page} carries {brand:?}");
         }
         assert!(
-            body.contains(r#"<meta property="og:site_name" content="owner" />"#),
+            body.contains(r#"<meta property="og:site_name" content="owner's nostr notes" />"#),
             "{page} site name"
         );
         assert!(body.contains("nc-personal"), "{page} body class");
@@ -2342,13 +2351,15 @@ mod tests {
         assert!(!body.contains("an owner reply"));
         assert!(!body.contains("a stranger replies"));
         assert!(body.contains(&format!(
-            r#"<link rel="alternate" type="application/atom+xml" title="owner" href="{base}/feed.xml" />"#
+            r#"<link rel="alternate" type="application/atom+xml" title="owner's nostr notes" href="{base}/feed.xml" />"#
         )));
 
         // Every page wears the owner's chrome, not the gateway's.
         let owner_npub = owner.public_key().to_bech32().unwrap();
         assert_personal_chrome(&body, "/");
-        assert!(body.contains("<title>owner</title>"));
+        assert!(body.contains("<title>owner's nostr notes</title>"));
+        // The masthead still names the person, not the site.
+        assert!(body.contains(r#"<h1 class="nc-masthead-name">owner</h1>"#));
         assert!(body.contains(r#"class="nc-masthead""#));
         // The journal heads the day's posts with their permalink date.
         assert!(body.contains(r#"<time datetime="2024-01-01">"#));
@@ -2363,13 +2374,13 @@ mod tests {
             r#"<link rel="canonical" href="{base}{first_path}" />"#
         )));
         assert_personal_chrome(&body, "permalink");
-        assert!(body.contains("<title>First post on the blog · owner</title>"));
+        assert!(body.contains("<title>First post on the blog · owner's nostr notes</title>"));
 
         let resp = serve_path(&app, &article_path).await.expect("article");
         assert_eq!(resp.status(), StatusCode::OK);
         let body = body_string(resp).await;
         assert_personal_chrome(&body, "article");
-        assert!(body.contains("<title>My Article · owner</title>"));
+        assert!(body.contains("<title>My Article · owner's nostr notes</title>"));
 
         // The owner's npub and nprofile are the index: `/` is their profile.
         let nprofile = Nip19Profile::new(owner.public_key(), [])

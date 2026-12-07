@@ -2426,8 +2426,10 @@ mod tests {
         );
         assert!(body.contains("nc-personal"), "{page} body class");
         assert!(
-            body.contains(r#"<div class="nc-ambient" aria-hidden="true"><img src="https://example.com/banner.jpg" alt="" /></div>"#),
-            "{page} ambient banner"
+            body.contains(
+                r#"<span class="nc-brand-name">owner<span class="nc-dot">.</span></span>"#
+            ),
+            "{page} top-bar name"
         );
         for href in ["https://example.com/", "https://example.com/feed.xml"] {
             assert!(
@@ -2572,7 +2574,9 @@ mod tests {
         assert_personal_chrome(&body, "/");
         assert!(body.contains("<title>owner's nostr notes</title>"));
         // The masthead still names the person, not the site.
-        assert!(body.contains(r#"<h1 class="nc-masthead-name">owner</h1>"#));
+        assert!(body
+            .contains(r#"<h1 class="nc-masthead-name">owner<span class="nc-dot">.</span></h1>"#));
+        assert!(body.contains(r#"<p class="nc-label">notes</p>"#));
         assert!(body.contains(r#"class="nc-masthead""#));
         // The journal heads the day's posts with their permalink date.
         assert!(body.contains(r#"<time datetime="2024-01-01">"#));

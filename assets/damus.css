@@ -1315,90 +1315,184 @@ a:hover {
 }
 
 /* ------------------------------------------------------------------
-   Personal mode (`--mode personal`): one person's blog. Every rule is
+   Personal mode (`--mode personal`): one person's site. Every rule is
    scoped under `body.nc-personal` or an `nc-` class, so gateway pages are
-   untouched. The token overrides recolour the shared note/feed/profile
-   styles; the rest is the owner's ambient backdrop, the top bar, the
-   index hero and journal, and the footer.
+   untouched. The look is a dark terminal page: near-black panels on
+   hairlines, monospace for names, dates and controls, system sans for
+   prose, and one laser-red accent. It uses only system fonts, so nothing
+   is downloaded. The token overrides recolour the shared note/feed/profile
+   styles; the rest is the top bar, the index hero and journal, the note
+   page and the footer.
    ------------------------------------------------------------------ */
 body.nc-personal {
-  --damus-bg: #0d0e11;
-  --damus-gradient: none;
-  --damus-card-bg: rgba(22, 23, 28, 0.78);
-  --damus-card-border: rgba(255, 255, 255, 0.08);
-  --damus-text: #f1ede7;
-  --damus-muted: rgba(241, 237, 231, 0.6);
-  --damus-accent: #ffb26b;
-  --damus-accent-strong: #ffcf9e;
-  --damus-highlight: rgba(255, 178, 107, 0.14);
-  --nc-accent-soft: rgba(255, 178, 107, 0.14);
-  --nc-serif: "Iowan Old Style", "Charter", "Palatino Linotype", Palatino, Georgia, serif;
+  --nc-bg: #0a0a0b;
+  --nc-panel: #121214;
+  --nc-panel-2: #17171a;
+  --nc-line: #232327;
+  --nc-line-hover: #3a3a40;
+  --nc-fg: #e8e5df;
+  --nc-dim: #8f8a82;
+  --nc-faint: #5a5650;
+  --nc-laser: #ff4b2b;
+  --nc-laser-glow: rgba(255, 75, 43, 0.35);
+  --nc-laser-soft: rgba(255, 75, 43, 0.12);
+  --nc-mono: ui-monospace, "SF Mono", "JetBrains Mono", "Iosevka", Menlo, Consolas, "DejaVu Sans Mono", "Liberation Mono", monospace;
+  --nc-sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+  --nc-r: 18px;
   --nc-column: 680px;
   --nc-wide: 880px;
+
+  --damus-bg: var(--nc-bg);
+  --damus-gradient: none;
+  --damus-card-bg: var(--nc-panel);
+  --damus-card-border: var(--nc-line);
+  --damus-text: var(--nc-fg);
+  --damus-muted: var(--nc-dim);
+  --damus-accent: var(--nc-laser);
+  --damus-accent-strong: var(--nc-laser);
+  --damus-highlight: var(--nc-laser-soft);
+  --damus-font: var(--nc-sans);
+
+  font: 16px/1.55 var(--nc-sans);
+  letter-spacing: normal;
+  -webkit-font-smoothing: antialiased;
+  /* The full-width masthead is 100vw, which counts a classic scrollbar */
+  overflow-x: clip;
+}
+
+body.nc-personal ::selection {
+  background: var(--nc-laser);
+  color: #000;
+}
+
+body.nc-personal h1,
+body.nc-personal h2,
+body.nc-personal h3 {
+  color: var(--nc-fg);
+}
+
+/* Links in prose read as text, underlined faintly, and light up red */
+body.nc-personal .damus-note-body a:not(.damus-mention-chip),
+body.nc-personal .nc-masthead-about a:not(.damus-mention-chip) {
+  color: var(--nc-fg);
+  text-decoration: underline;
+  text-decoration-color: var(--nc-faint);
+  text-underline-offset: 3px;
+  overflow-wrap: anywhere;
+}
+
+body.nc-personal .damus-note-body a:not(.damus-mention-chip):hover,
+body.nc-personal .nc-masthead-about a:not(.damus-mention-chip):hover {
+  color: var(--nc-laser);
+  text-decoration-color: var(--nc-laser);
 }
 
 /* Hard-coded purples and the Damus display face, swapped for the palette */
 body.nc-personal .damus-meta-icon,
 body.nc-personal .damus-article-topic,
 body.nc-personal .damus-embedded-quote-type {
-  background: var(--nc-accent-soft);
-}
-
-body.nc-personal .damus-embedded-quote:hover,
-body.nc-personal .damus-reply:hover {
-  border-color: rgba(255, 178, 107, 0.35);
+  background: var(--nc-laser-soft);
 }
 
 body.nc-personal .damus-article-title,
 body.nc-personal .damus-index-article-title {
-  font-family: var(--nc-serif);
+  font-family: var(--nc-mono);
   font-weight: 700;
+  letter-spacing: -0.03em;
 }
 
 body.nc-personal .damus-card {
-  box-shadow: 0 30px 80px rgba(0, 0, 0, 0.35);
+  background: var(--nc-panel);
+  border: 1px solid var(--nc-line);
+  border-radius: var(--nc-r);
+  box-shadow: none;
   backdrop-filter: none;
-  border-radius: 22px;
 }
 
-/* The owner's banner (or avatar), blurred into a fixed backdrop. It is its
-   own composited layer, like the gateway's body::before gradient, so
-   scrolling never repaints it. */
-.nc-ambient {
-  position: fixed;
-  inset: 0;
-  z-index: -1;
-  overflow: hidden;
-  pointer-events: none;
+body.nc-personal .damus-embedded-quote {
+  background: var(--nc-bg);
+  border-color: var(--nc-line);
+  border-radius: 10px;
 }
 
-.nc-ambient img {
-  position: absolute;
-  top: -15%;
-  left: -15%;
-  width: 130%;
-  height: 130%;
-  object-fit: cover;
-  filter: blur(90px) saturate(1.6);
-  opacity: 0.55;
-  transform: translateZ(0);
+body.nc-personal .damus-embedded-quote:hover,
+body.nc-personal .damus-reply:hover {
+  border-color: var(--nc-laser);
 }
 
-.nc-ambient::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(180deg, rgba(13, 14, 17, 0.15) 0%, rgba(13, 14, 17, 0.62) 45%, rgba(13, 14, 17, 0.9) 100%);
+body.nc-personal .damus-embedded-quote-time,
+body.nc-personal .damus-embedded-quote-username,
+body.nc-personal .damus-reply-time {
+  font-family: var(--nc-mono);
+  font-size: 0.75rem;
+  color: var(--nc-faint);
 }
 
-/* Top bar: the owner's avatar and name, then their nav */
+body.nc-personal .damus-note-stats {
+  border-top-color: var(--nc-line);
+}
+
+body.nc-personal .damus-stat {
+  font: 0.75rem var(--nc-mono);
+  color: var(--nc-faint);
+}
+
+body.nc-personal .damus-note-body code,
+body.nc-personal .damus-note-body pre {
+  font-family: var(--nc-mono);
+  background: var(--nc-bg);
+  border: 1px solid var(--nc-line);
+}
+
+body.nc-personal .damus-note-body pre {
+  border-radius: 10px;
+}
+
+body.nc-personal .damus-note-body img,
+body.nc-personal .damus-feed-content.damus-note-body img {
+  border-radius: 10px;
+  border: 1px solid var(--nc-line);
+  box-shadow: none;
+}
+
+body.nc-personal .damus-mention-chip {
+  background: var(--nc-panel-2);
+  box-shadow: inset 0 0 0 1px var(--nc-line);
+}
+
+body.nc-personal .damus-mention-chip:hover {
+  background: var(--nc-panel-2);
+  box-shadow: inset 0 0 0 1px var(--nc-laser);
+  color: var(--nc-laser);
+}
+
+/* The section label: `~/notes`, the tilde-slash in red */
+.nc-label {
+  margin: 0 0 28px;
+  font: 0.8rem var(--nc-mono);
+  color: var(--nc-dim);
+  letter-spacing: 0.04em;
+}
+
+.nc-label::before {
+  content: "~/";
+  color: var(--nc-laser);
+}
+
+/* The handle's full stop: a red dot after the owner's name */
+.nc-dot {
+  color: var(--nc-laser);
+}
+
+/* Top bar: the owner's avatar and name, then their nav as outlined
+   monospace buttons */
 .nc-topbar {
   position: sticky;
   top: 0;
   z-index: 10;
-  background: rgba(13, 14, 17, 0.55);
-  backdrop-filter: blur(16px) saturate(1.4);
-  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+  background: rgba(10, 10, 11, 0.82);
+  backdrop-filter: blur(10px);
+  border-bottom: 1px solid var(--nc-line);
 }
 
 .nc-topbar-inner {
@@ -1416,37 +1510,40 @@ body.nc-personal .damus-card {
   align-items: center;
   gap: 10px;
   min-width: 0;
-  color: var(--damus-text);
+  color: var(--nc-fg);
 }
 
 .nc-brand:hover {
-  color: #ffffff;
+  color: var(--nc-fg);
   text-decoration: none;
 }
 
 .nc-brand-avatar {
-  width: 34px;
-  height: 34px;
+  width: 30px;
+  height: 30px;
   border-radius: 50%;
   object-fit: cover;
   flex-shrink: 0;
-  background: rgba(255, 255, 255, 0.08);
-  box-shadow: 0 0 0 2px rgba(255, 178, 107, 0.5);
+  background: var(--nc-panel-2);
+  box-shadow: 0 0 0 1px var(--nc-line);
 }
 
 .nc-brand-name {
-  font-family: var(--nc-serif);
-  font-size: 1.2rem;
-  font-weight: 700;
+  font: 700 1.05rem/1 var(--nc-mono);
+  letter-spacing: -0.03em;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
+.nc-brand:hover .nc-brand-name {
+  color: var(--nc-laser);
+}
+
 .nc-nav {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 8px;
   flex-shrink: 0;
 }
 
@@ -1454,39 +1551,40 @@ body.nc-personal .damus-card {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  padding: 7px 14px;
-  border-radius: 999px;
-  color: var(--damus-muted);
-  font-size: 0.95rem;
-  font-weight: 500;
-  transition: background 160ms ease, color 160ms ease;
+  padding: 6px 12px;
+  border: 1px solid var(--nc-line);
+  border-radius: 10px;
+  color: var(--nc-dim);
+  font: 0.8rem var(--nc-mono);
+  transition: border-color 150ms ease, color 150ms ease, background 150ms ease;
 }
 
 .nc-nav-link:hover {
-  background: rgba(255, 255, 255, 0.07);
-  color: var(--damus-text);
+  border-color: var(--nc-laser);
+  color: var(--nc-laser);
   text-decoration: none;
 }
 
-/* The owner's own site (their NIP-05 domain): the main action, outlined */
+/* The owner's own site (their NIP-05 domain): the primary action */
 .nc-nav-home {
-  color: var(--damus-text);
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.16);
+  border-color: var(--nc-laser);
+  color: var(--nc-laser);
 }
 
 .nc-nav-home:hover {
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.28);
+  background: var(--nc-laser);
+  color: #000;
 }
 
 .nc-nav-icon {
   display: inline-flex;
-  width: 18px;
-  height: 18px;
+  width: 15px;
+  height: 15px;
 }
 
 .nc-nav-icon svg {
-  width: 18px;
-  height: 18px;
+  width: 15px;
+  height: 15px;
 }
 
 /* The page column: wide on the index, a reading column elsewhere */
@@ -1501,17 +1599,21 @@ body.nc-personal .damus-card {
   max-width: calc(var(--nc-wide) + 32px);
 }
 
-/* Index hero: banner, overlapping avatar with buttons, name, meta, about */
+/* Index hero, full width: the owner's banner faded into the background
+   behind a glowing avatar, their name huge in monospace with a red full
+   stop, their handle and links, their about, and outlined actions */
 .nc-masthead {
-  margin: 24px 0 0;
+  position: relative;
+  width: 100vw;
+  margin-left: calc(50% - 50vw);
+  overflow: hidden;
+  border-bottom: 1px solid var(--nc-line);
 }
 
 .nc-masthead-banner {
-  aspect-ratio: 3 / 1;
-  border-radius: 24px;
-  overflow: hidden;
-  background: radial-gradient(circle at 20% 30%, rgba(255, 178, 107, 0.45), rgba(255, 178, 107, 0) 60%), linear-gradient(135deg, #2a2119, #15161b);
-  box-shadow: 0 30px 80px rgba(0, 0, 0, 0.45);
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(70% 90% at 85% 20%, var(--nc-laser-soft), transparent 60%);
 }
 
 .nc-masthead-banner img {
@@ -1519,116 +1621,139 @@ body.nc-personal .damus-card {
   height: 100%;
   object-fit: cover;
   display: block;
+  opacity: 0.3;
+  filter: saturate(0.8);
 }
 
-.nc-masthead-banner-empty {
-  aspect-ratio: 5 / 1;
+/* Fade the banner out toward the bottom and behind the text */
+.nc-masthead-banner::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(ellipse 60% 70% at 25% 50%, rgba(10, 10, 11, 0.88), transparent 70%),
+    linear-gradient(to bottom, rgba(10, 10, 11, 0.25) 0%, transparent 35%, var(--nc-bg));
 }
 
 .nc-masthead-body {
-  padding: 0 28px;
-}
-
-.nc-masthead-id {
+  position: relative;
+  z-index: 1;
+  max-width: calc(var(--nc-wide) + 32px);
+  margin: 0 auto;
+  padding: 72px 16px 64px;
   display: flex;
-  align-items: flex-end;
-  justify-content: space-between;
-  flex-wrap: wrap;
-  gap: 12px;
-  margin-top: -64px;
+  flex-direction: column;
+  align-items: flex-start;
 }
 
 .nc-masthead-avatar {
-  width: 128px;
-  height: 128px;
+  width: 112px;
+  height: 112px;
   border-radius: 50%;
   object-fit: cover;
-  border: 5px solid var(--damus-bg);
-  background: var(--damus-card-bg);
-  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5);
   display: block;
-  position: relative;
-}
-
-.nc-masthead-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-  padding-bottom: 8px;
-}
-
-.nc-button {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 10px 18px;
-  border-radius: 999px;
-  background: var(--damus-accent);
-  color: #1d1308;
-  font-weight: 700;
-  font-size: 0.95rem;
-  box-shadow: 0 10px 28px rgba(255, 178, 107, 0.28);
-  transition: transform 160ms ease, box-shadow 160ms ease, background 160ms ease;
-}
-
-.nc-button:hover {
-  color: #1d1308;
-  text-decoration: none;
-  transform: translateY(-1px);
-  box-shadow: 0 14px 34px rgba(255, 178, 107, 0.38);
-}
-
-.nc-button-icon,
-.nc-button-icon svg {
-  display: inline-flex;
-  width: 17px;
-  height: 17px;
-}
-
-.nc-button-ghost {
-  background: rgba(255, 255, 255, 0.06);
-  color: var(--damus-text);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  box-shadow: none;
-}
-
-.nc-button-ghost:hover {
-  background: rgba(255, 255, 255, 0.1);
-  color: #ffffff;
-  box-shadow: none;
+  background: var(--nc-panel-2);
+  box-shadow: 0 0 0 1px var(--nc-line), 0 0 60px -6px var(--nc-laser-glow);
 }
 
 .nc-masthead-name {
-  font-family: var(--nc-serif);
-  font-size: clamp(2.4rem, 6vw, 3.6rem);
-  line-height: 1.05;
-  letter-spacing: -0.02em;
-  margin: 18px 0 8px;
-  color: #ffffff;
+  margin: 20px 0 0;
+  max-width: 100%;
+  font: 800 clamp(3.2rem, 11vw, 7.5rem)/1.05 var(--nc-mono);
+  letter-spacing: -0.06em;
+  color: var(--nc-fg);
+  overflow-wrap: anywhere;
+}
+
+.nc-masthead-name .nc-dot {
+  text-shadow: 0 0 24px var(--nc-laser-glow);
 }
 
 .nc-masthead-meta {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
-  gap: 8px;
-  color: var(--damus-muted);
-  font-size: 1rem;
+  gap: 6px 10px;
+  margin-top: 0.4em;
+  padding-top: clamp(6px, 1.6vw, 16px);
+  font: 500 1rem/1.3 var(--nc-mono);
+  color: var(--nc-dim);
+}
+
+.nc-masthead-meta a {
+  color: var(--nc-dim);
+}
+
+.nc-masthead-meta a:hover {
+  color: var(--nc-laser);
+  text-decoration: none;
+}
+
+.nc-masthead-dot {
+  color: var(--nc-faint);
 }
 
 .nc-masthead-about {
-  margin: 18px 0 0;
-  max-width: 62ch;
-  font-size: 1.08rem;
-  line-height: 1.65;
-  color: rgba(241, 237, 231, 0.88);
+  margin: 22px 0 0;
+  max-width: 36rem;
+  font-size: clamp(1.1rem, 2.2vw, 1.3rem);
+  line-height: 1.45;
+  color: var(--nc-fg);
   overflow-wrap: anywhere;
 }
 
+.nc-masthead-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 34px;
+}
+
+.nc-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border: 1px solid var(--nc-laser);
+  border-radius: 10px;
+  background: rgba(18, 18, 20, 0.7);
+  backdrop-filter: blur(6px);
+  color: var(--nc-laser);
+  font: 0.85rem var(--nc-mono);
+  transition: border-color 150ms ease, color 150ms ease, background 150ms ease;
+}
+
+.nc-button:hover {
+  background: var(--nc-laser);
+  color: #000;
+  text-decoration: none;
+}
+
+.nc-button-icon,
+.nc-button-icon svg {
+  display: inline-flex;
+  width: 15px;
+  height: 15px;
+}
+
+.nc-button-ghost {
+  border-color: var(--nc-line);
+  color: var(--nc-fg);
+}
+
+.nc-button-ghost:hover {
+  background: rgba(18, 18, 20, 0.7);
+  border-color: var(--nc-laser);
+  color: var(--nc-laser);
+}
+
 /* Journal: posts grouped by day, the date in a sticky gutter on a
-   timeline */
+   hairline timeline */
+.nc-posts {
+  padding-top: 72px;
+}
+
 .nc-journal {
-  margin-top: 48px;
   display: flex;
   flex-direction: column;
   gap: 40px;
@@ -1636,15 +1761,15 @@ body.nc-personal .damus-card {
 
 .nc-day {
   display: grid;
-  grid-template-columns: 112px minmax(0, 1fr);
-  gap: 0 28px;
+  grid-template-columns: 96px minmax(0, 1fr);
+  gap: 0 26px;
   align-items: start;
 }
 
 .nc-day-label {
   position: sticky;
-  top: 84px;
-  margin: 2px 0 0;
+  top: 76px;
+  margin: 4px 0 0;
   font-weight: 400;
   text-align: right;
 }
@@ -1654,28 +1779,27 @@ body.nc-personal .damus-card {
   flex-direction: column;
   align-items: flex-end;
   line-height: 1;
+  font-family: var(--nc-mono);
 }
 
 .nc-day-month {
-  text-transform: uppercase;
-  letter-spacing: 0.16em;
-  font-size: 0.78rem;
-  font-weight: 700;
-  color: var(--damus-accent);
+  text-transform: lowercase;
+  letter-spacing: 0.04em;
+  font-size: 0.8rem;
+  color: var(--nc-laser);
 }
 
 .nc-day-num {
-  font-family: var(--nc-serif);
-  font-size: 3rem;
-  font-weight: 700;
-  color: #ffffff;
-  margin: 6px 0 4px;
+  font-size: 2.6rem;
+  font-weight: 800;
+  letter-spacing: -0.06em;
+  color: var(--nc-fg);
+  margin: 6px 0 6px;
 }
 
 .nc-day-year {
-  font-size: 0.8rem;
-  letter-spacing: 0.1em;
-  color: var(--damus-muted);
+  font-size: 0.75rem;
+  color: var(--nc-faint);
 }
 
 .nc-day-posts {
@@ -1683,50 +1807,63 @@ body.nc-personal .damus-card {
   display: flex;
   flex-direction: column;
   gap: 14px;
-  padding-left: 28px;
-  border-left: 1px solid rgba(255, 255, 255, 0.1);
+  padding-left: 26px;
+  border-left: 1px solid var(--nc-line);
 }
 
 .nc-day-posts::before {
   content: "";
   position: absolute;
-  left: -6px;
-  top: 18px;
-  width: 11px;
-  height: 11px;
+  left: -4px;
+  top: 22px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
-  background: var(--damus-accent);
-  box-shadow: 0 0 0 5px rgba(255, 178, 107, 0.16);
+  background: var(--nc-laser);
+  box-shadow: 0 0 10px var(--nc-laser);
 }
 
-/* Each post a card, with its author's avatar and name as on any feed */
+/* Each post a card, like the homepage's note cards */
 .nc-journal .damus-feed-item {
-  background: var(--damus-card-bg);
-  border: 1px solid var(--damus-card-border);
-  border-radius: 18px;
-  padding: 18px 22px;
-  transition: border-color 160ms ease, transform 160ms ease;
+  background: var(--nc-panel);
+  border: 1px solid var(--nc-line);
+  border-radius: var(--nc-r);
+  padding: 20px 22px;
+  transition: border-color 150ms ease;
 }
 
 .nc-journal .damus-feed-item:hover {
-  background: var(--damus-card-bg);
-  border-color: rgba(255, 178, 107, 0.32);
-  transform: translateY(-1px);
+  background: var(--nc-panel);
+  border-color: var(--nc-laser);
 }
 
+.nc-journal .damus-feed-avatar {
+  width: 34px;
+  height: 34px;
+  background: var(--nc-panel-2);
+  box-shadow: 0 0 0 1px var(--nc-line);
+}
 
-.nc-journal .damus-feed-time {
-  font-size: 0.85rem;
-  letter-spacing: 0.02em;
+body.nc-personal .damus-feed-author {
+  font-weight: 600;
+  color: var(--nc-fg);
+}
+
+body.nc-personal .damus-feed-handle,
+body.nc-personal .damus-feed-dot,
+body.nc-personal .damus-feed-time {
+  font: 0.75rem var(--nc-mono);
+  color: var(--nc-faint);
+}
+
+body.nc-personal .damus-feed-time:hover {
+  color: var(--nc-laser);
+  text-decoration: none;
 }
 
 .nc-journal .damus-feed-content.damus-note-body {
-  font-size: 1.1rem;
-  line-height: 1.6;
-}
-
-.nc-journal .damus-note-stats {
-  border-top-color: rgba(255, 255, 255, 0.06);
+  font-size: 1rem;
+  line-height: 1.55;
 }
 
 /* Article rows: a card with the hero image across the top */
@@ -1752,6 +1889,7 @@ body.nc-personal .damus-card {
   aspect-ratio: 2 / 1;
   object-fit: cover;
   border-radius: 0;
+  border-bottom: 1px solid var(--nc-line);
   margin: 0;
 }
 
@@ -1766,46 +1904,53 @@ body.nc-personal .damus-card {
 }
 
 .nc-journal .damus-index-article .damus-feed-handle {
-  text-transform: uppercase;
-  letter-spacing: 0.12em;
-  font-size: 0.75rem;
-  font-weight: 700;
-  color: var(--damus-accent);
+  color: var(--nc-laser);
 }
 
 .nc-journal .damus-index-article-title {
-  font-size: 1.75rem;
-  line-height: 1.2;
+  font-size: 1.6rem;
+  line-height: 1.15;
   margin: 6px 0 8px;
 }
 
+.nc-journal .damus-index-article-title a {
+  color: var(--nc-fg);
+}
+
+.nc-journal .damus-index-article:hover .damus-index-article-title a {
+  color: var(--nc-laser);
+}
+
 .nc-journal .damus-index-article .damus-article-summary {
-  font-size: 1.02rem;
+  color: var(--nc-dim);
   margin: 0;
 }
 
 .nc-index .damus-index-pager {
-  padding: 36px 0 8px 140px;
+  padding: 36px 0 8px 122px;
   text-align: left;
 }
 
 .nc-index .damus-index-pager a {
   display: inline-block;
-  padding: 10px 22px;
-  border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(255, 255, 255, 0.05);
-  color: var(--damus-text);
+  padding: 8px 14px;
+  border: 1px solid var(--nc-line);
+  border-radius: 10px;
+  color: var(--nc-dim);
+  font: 0.85rem var(--nc-mono);
 }
 
 .nc-index .damus-index-pager a:hover {
-  border-color: rgba(255, 178, 107, 0.45);
-  color: #ffffff;
+  border-color: var(--nc-laser);
+  color: var(--nc-laser);
   text-decoration: none;
 }
 
 .nc-index .damus-feed-empty {
-  padding: 56px 0;
+  padding: 28px;
+  border: 1px dashed var(--nc-line);
+  border-radius: var(--nc-r);
+  font: 0.9rem var(--nc-mono);
 }
 
 /* Note and profile pages: a back link, then the card */
@@ -1813,14 +1958,13 @@ body.nc-personal .damus-card {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  margin: 24px 0 14px;
-  color: var(--damus-muted);
-  font-size: 0.92rem;
-  font-weight: 500;
+  margin: 28px 0 14px;
+  color: var(--nc-dim);
+  font: 0.85rem var(--nc-mono);
 }
 
 .nc-back:hover {
-  color: var(--damus-accent);
+  color: var(--nc-laser);
   text-decoration: none;
 }
 
@@ -1830,36 +1974,52 @@ body.nc-personal .damus-card {
   gap: 24px;
 }
 
-/* The note itself reads like a post: serif, large */
 .nc-note-page .damus-card .damus-note-body {
-  font-family: var(--nc-serif);
-  font-size: clamp(1.3rem, 2.6vw, 1.5rem);
+  font-size: clamp(1.15rem, 2.2vw, 1.3rem);
   line-height: 1.55;
-  color: #ffffff;
+  color: var(--nc-fg);
 }
 
 body.nc-personal .damus-note-avatar {
   border-radius: 50%;
-  border-color: rgba(255, 178, 107, 0.55);
+  border-color: var(--nc-line);
+  box-shadow: 0 0 40px -8px var(--nc-laser-glow);
 }
 
-/* Replies: a headed list of separate cards */
+body.nc-personal .damus-note-author {
+  font: 700 1.15rem var(--nc-mono);
+  letter-spacing: -0.03em;
+  color: var(--nc-fg);
+}
+
+body.nc-personal .damus-note-handle,
+body.nc-personal .damus-note-time {
+  font: 0.8rem var(--nc-mono);
+  color: var(--nc-faint);
+}
+
+/* Replies: a labelled list of separate cards */
 .nc-note-page .damus-replies {
   gap: 10px;
 }
 
+/* `~/replies`, its first two characters red like `.nc-label`'s */
 .nc-note-page .damus-replies::before {
-  content: "Replies";
-  margin: 8px 0 6px;
-  text-transform: uppercase;
-  letter-spacing: 0.16em;
-  font-size: 0.78rem;
-  font-weight: 700;
-  color: var(--damus-accent);
+  content: "~/replies";
+  align-self: flex-start;
+  margin: 12px 0 8px;
+  font: 0.8rem var(--nc-mono);
+  letter-spacing: 0.04em;
+  background: linear-gradient(90deg, var(--nc-laser) 2.08ch, var(--nc-dim) 2.08ch);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
 }
 
 .nc-note-page .damus-reply {
-  border-radius: 16px;
+  background: var(--nc-panel);
+  border-color: var(--nc-line);
+  border-radius: 14px;
   padding: 14px 18px;
 }
 
@@ -1871,58 +2031,67 @@ body.nc-personal .damus-note-avatar {
   margin-top: 16px;
 }
 
-/* Footer: the owner's signature */
+/* Footer: the owner's signature and links, on a hairline */
 .nc-footer {
-  max-width: calc(var(--nc-column) + 32px);
-  margin: 56px auto 0;
-  padding: 32px 16px 48px;
-  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  max-width: calc(var(--nc-wide) + 32px);
+  margin: 120px auto 0;
+  padding: 40px 16px 56px;
+  border-top: 1px solid var(--nc-line);
   display: flex;
-  flex-direction: column;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 12px;
-  color: var(--damus-muted);
-  font-size: 0.88rem;
+  justify-content: space-between;
+  gap: 16px 24px;
+  color: var(--nc-dim);
 }
 
 .nc-footer-sig {
   display: inline-flex;
   align-items: center;
   gap: 10px;
-  color: var(--damus-text);
+  color: var(--nc-fg);
 }
 
 .nc-footer-sig:hover {
-  color: #ffffff;
+  color: var(--nc-fg);
   text-decoration: none;
 }
 
+.nc-footer-sig:hover .nc-footer-name {
+  color: var(--nc-laser);
+}
+
 .nc-footer-avatar {
-  width: 40px;
-  height: 40px;
+  width: 28px;
+  height: 28px;
   border-radius: 50%;
   object-fit: cover;
+  box-shadow: 0 0 0 1px var(--nc-line);
 }
 
 .nc-footer-name {
-  font-family: var(--nc-serif);
-  font-size: 1.15rem;
-  font-weight: 700;
+  font: 700 1rem var(--nc-mono);
+  letter-spacing: -0.03em;
 }
 
 .nc-footer-links {
   display: flex;
   flex-wrap: wrap;
-  justify-content: center;
   gap: 8px;
+  font: 0.8rem var(--nc-mono);
+  color: var(--nc-faint);
 }
 
 .nc-footer-links a {
-  color: var(--damus-muted);
+  color: var(--nc-dim);
+  text-decoration: underline;
+  text-decoration-color: var(--nc-faint);
+  text-underline-offset: 3px;
 }
 
 .nc-footer-links a:hover {
-  color: var(--damus-accent);
+  color: var(--nc-laser);
+  text-decoration-color: var(--nc-laser);
 }
 
 /* Narrow screens: the date sits above its posts instead of in a gutter */
@@ -1959,7 +2128,6 @@ body.nc-personal .damus-note-avatar {
 
   .nc-index .damus-index-pager {
     padding-left: 0;
-    text-align: center;
   }
 }
 
@@ -1970,57 +2138,46 @@ body.nc-personal .damus-note-avatar {
   }
 
   .nc-nav-link {
-    padding: 8px;
+    padding: 7px;
   }
 
   .nc-nav-icon,
   .nc-nav-icon svg {
-    width: 20px;
-    height: 20px;
-  }
-
-  .nc-masthead {
-    margin-top: 12px;
-  }
-
-  .nc-masthead-banner {
-    aspect-ratio: 2.2 / 1;
-    border-radius: 18px;
+    width: 17px;
+    height: 17px;
   }
 
   .nc-masthead-body {
-    padding: 0 4px;
-  }
-
-  .nc-masthead-id {
-    margin-top: -46px;
+    padding: 48px 20px 48px;
   }
 
   .nc-masthead-avatar {
-    width: 92px;
-    height: 92px;
-    border-width: 4px;
+    width: 88px;
+    height: 88px;
   }
 
-  .nc-masthead-actions {
-    padding-bottom: 0;
-  }
-
-  .nc-button {
-    padding: 8px 14px;
-    font-size: 0.88rem;
-  }
-
-  .nc-journal {
-    margin-top: 32px;
+  .nc-posts {
+    padding-top: 56px;
   }
 
   .nc-journal .damus-feed-item {
-    padding: 16px 18px;
+    padding: 18px;
   }
 
   .nc-journal .damus-index-article {
     padding: 0;
+  }
+
+  .nc-footer {
+    margin-top: 80px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  body.nc-personal *,
+  body.nc-personal *::before,
+  body.nc-personal *::after {
+    transition: none !important;
   }
 }
 

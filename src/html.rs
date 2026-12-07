@@ -2368,7 +2368,7 @@ fn profile_style_page(head: &ProfileHead<'_>, body: &str) -> String {
     let theme_color = html_escape::encode_double_quoted_attribute(head.theme_color);
     format!(
         "<!DOCTYPE html>\n\
-<html lang=\"en\">\n  <head>\n    <meta charset=\"UTF-8\" />\n    <title>{page_title}</title>\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <meta name=\"description\" content=\"{description}\" />\n    {robots}\n    <link rel=\"canonical\" href=\"{canonical_url}\" />\n    {feed_link}\n    <link rel=\"preload\" href=\"/fonts/PoetsenOne-Regular.ttf\" as=\"font\" type=\"font/ttf\" crossorigin />\n    <link rel=\"stylesheet\" href=\"/damus.css?v=21\" type=\"text/css\" />\n    <meta property=\"og:title\" content=\"{title_attr}\" />\n    <meta property=\"og:description\" content=\"{description}\" />\n    <meta property=\"og:type\" content=\"{og_type}\" />\n    <meta property=\"og:url\" content=\"{canonical_url}\" />\n    <meta property=\"og:image\" content=\"{og_image}\" />\n    <meta property=\"og:image:alt\" content=\"{og_image_alt}\" />\n    <meta property=\"og:image:height\" content=\"600\" />\n    <meta property=\"og:image:width\" content=\"1200\" />\n    <meta property=\"og:image:type\" content=\"image/png\" />\n    <meta property=\"og:site_name\" content=\"{site_name}\" />\n    <meta name=\"twitter:card\" content=\"summary_large_image\" />\n    <meta name=\"twitter:title\" content=\"{title_attr}\" />\n    <meta name=\"twitter:description\" content=\"{description}\" />\n    <meta name=\"twitter:image\" content=\"{og_image}\" />\n    <meta name=\"theme-color\" content=\"{theme_color}\" />\n  </head>\n  {body}\n</html>\n",
+<html lang=\"en\">\n  <head>\n    <meta charset=\"UTF-8\" />\n    <title>{page_title}</title>\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <meta name=\"description\" content=\"{description}\" />\n    {robots}\n    <link rel=\"canonical\" href=\"{canonical_url}\" />\n    {feed_link}\n    <link rel=\"preload\" href=\"/fonts/PoetsenOne-Regular.ttf\" as=\"font\" type=\"font/ttf\" crossorigin />\n    <link rel=\"stylesheet\" href=\"/damus.css?v=22\" type=\"text/css\" />\n    <meta property=\"og:title\" content=\"{title_attr}\" />\n    <meta property=\"og:description\" content=\"{description}\" />\n    <meta property=\"og:type\" content=\"{og_type}\" />\n    <meta property=\"og:url\" content=\"{canonical_url}\" />\n    <meta property=\"og:image\" content=\"{og_image}\" />\n    <meta property=\"og:image:alt\" content=\"{og_image_alt}\" />\n    <meta property=\"og:image:height\" content=\"600\" />\n    <meta property=\"og:image:width\" content=\"1200\" />\n    <meta property=\"og:image:type\" content=\"image/png\" />\n    <meta property=\"og:site_name\" content=\"{site_name}\" />\n    <meta name=\"twitter:card\" content=\"summary_large_image\" />\n    <meta name=\"twitter:title\" content=\"{title_attr}\" />\n    <meta name=\"twitter:description\" content=\"{description}\" />\n    <meta name=\"twitter:image\" content=\"{og_image}\" />\n    <meta name=\"theme-color\" content=\"{theme_color}\" />\n  </head>\n  {body}\n</html>\n",
     )
 }
 
@@ -2658,16 +2658,24 @@ pub fn serve_index_html(
         text.about.to_string()
     };
 
-    let feed_class = if owner.is_some() {
-        "damus-feed nc-journal"
+    // The owner's journal sits under a `~/notes` label, like the sections
+    // of a personal homepage.
+    let center = if owner.is_some() {
+        format!(
+            r#"{header_html}
+        <div class="nc-posts">
+          <p class="nc-label">notes</p>
+          <section class="damus-feed nc-journal">{feed_html}</section>
+          {older_html}
+        </div>"#
+        )
     } else {
-        "damus-feed"
-    };
-    let center = format!(
-        r#"{header_html}
-        <section class="{feed_class}">{feed_html}</section>
+        format!(
+            r#"{header_html}
+        <section class="damus-feed">{feed_html}</section>
         {older_html}"#
-    );
+        )
+    };
     let chrome = match &owner {
         Some(owner) => PageChrome {
             page_title: owner.page_title(None),
@@ -2820,6 +2828,18 @@ impl<'a> OwnerSite<'a> {
         }
     }
 
+    /// [`Self::site_name`] as HTML, closed with the theme's red full stop
+    /// ("jb55.") unless it already ends in punctuation.
+    fn site_name_html(&self) -> String {
+        let name = self.site_name();
+        let dot = if name.chars().last().is_some_and(char::is_alphanumeric) {
+            r#"<span class="nc-dot">.</span>"#
+        } else {
+            ""
+        };
+        format!("{}{dot}", html_escape::encode_text(&name))
+    }
+
     /// The site's title, "jb55's nostr notes": the `<title>` of the index,
     /// `og:site_name`, and the tail of every other page title. The top bar
     /// and masthead show [`Self::site_name`], the person.
@@ -2851,12 +2871,6 @@ impl<'a> OwnerSite<'a> {
             .and_then(|p| p.banner())
             .map(str::trim)
             .filter(|url| !url.is_empty())
-    }
-
-    /// The image the page's ambient glow is blurred from: the banner, else
-    /// the avatar. `None` leaves the plain background gradient.
-    fn ambient_url(&self) -> Option<&'a str> {
-        self.banner().or(self.text.picture)
     }
 }
 
@@ -2894,7 +2908,7 @@ fn render_personal_body(
     let home = attr(&app.config.index_url(owner.user));
     let feed = attr(&app.config.feed_url(owner.user));
     let avatar = attr(&owner.avatar_url(base_url));
-    let name = html_escape::encode_text(&owner.site_name()).into_owned();
+    let name = owner.site_name_html();
     // A way back to the owner's own site (NIP-05 domain, else website): the
     // first action in the top bar, and a footer link.
     let home_link = owner.home_link();
@@ -2927,24 +2941,12 @@ fn render_personal_body(
             )
         })
         .unwrap_or_default();
-    // The owner's banner (or avatar), blurred into a fixed backdrop so the
-    // whole site takes on their colours.
-    let ambient = owner
-        .ambient_url()
-        .map(|url| {
-            format!(
-                r#"<div class="nc-ambient" aria-hidden="true"><img src="{}" alt="" /></div>"#,
-                attr(url)
-            )
-        })
-        .unwrap_or_default();
     format!(
         r#"<body class="damus-shell-body nc-personal {page_class}">
-    {ambient}
     <header class="nc-topbar">
       <div class="nc-topbar-inner">
         <a class="nc-brand" href="{home}">
-          <img class="nc-brand-avatar" src="{avatar}" alt="" width="32" height="32" />
+          <img class="nc-brand-avatar" src="{avatar}" alt="" width="30" height="30" />
           <span class="nc-brand-name">{name}</span>
         </a>
         <nav class="nc-nav" aria-label="Primary">
@@ -2957,7 +2959,7 @@ fn render_personal_body(
     </main>
     <footer class="nc-footer">
       <a class="nc-footer-sig" href="{home}">
-        <img class="nc-footer-avatar" src="{avatar}" alt="" width="40" height="40" />
+        <img class="nc-footer-avatar" src="{avatar}" alt="" width="28" height="28" />
         <span class="nc-footer-name">{name}</span>
       </a>
       <div class="nc-footer-links">
@@ -2972,9 +2974,9 @@ fn render_personal_body(
     )
 }
 
-/// The top of the personal index: the owner's banner, avatar, name, handle,
-/// website, NIP-05 and about, with subscribe/follow buttons, in place of
-/// the gateway's full profile card.
+/// The top of the personal index: the owner's avatar, name, handle, website,
+/// NIP-05 and about, then subscribe/follow buttons, over their banner faded
+/// into the background, in place of the gateway's full profile card.
 fn build_owner_masthead_html(app: &Notecrumbs, txn: &Transaction, owner: &OwnerSite<'_>) -> String {
     let attr = |s: &str| html_escape::encode_double_quoted_attribute(s).into_owned();
     fn nonblank(s: Option<&str>) -> Option<&str> {
@@ -2984,10 +2986,10 @@ fn build_owner_masthead_html(app: &Notecrumbs, txn: &Transaction, owner: &OwnerS
 
     let banner_html = match owner.banner() {
         Some(banner) => format!(
-            r#"<div class="nc-masthead-banner"><img src="{}" alt="" /></div>"#,
+            r#"<div class="nc-masthead-banner" aria-hidden="true"><img src="{}" alt="" /></div>"#,
             attr(banner)
         ),
-        None => r#"<div class="nc-masthead-banner nc-masthead-banner-empty"></div>"#.to_string(),
+        None => r#"<div class="nc-masthead-banner" aria-hidden="true"></div>"#.to_string(),
     };
 
     let mut meta = Vec::new();
@@ -3042,23 +3044,21 @@ fn build_owner_masthead_html(app: &Notecrumbs, txn: &Transaction, owner: &OwnerS
         r#"<header class="nc-masthead">
           {banner_html}
           <div class="nc-masthead-body">
-            <div class="nc-masthead-id">
-              <img class="nc-masthead-avatar" src="{avatar}" alt="" width="128" height="128" />
-              <div class="nc-masthead-actions">
-                <a class="nc-button" href="{feed}"><span class="nc-button-icon" aria-hidden="true">{feed_icon}</span>Subscribe</a>
-                <a class="nc-button nc-button-ghost" href="{nostr}">Follow on nostr</a>
-              </div>
-            </div>
+            <img class="nc-masthead-avatar" src="{avatar}" alt="" width="112" height="112" />
             <h1 class="nc-masthead-name">{name}</h1>
             {meta_html}
             {about_block}
+            <nav class="nc-masthead-actions" aria-label="Follow">
+              <a class="nc-button" href="{feed}"><span class="nc-button-icon" aria-hidden="true">{feed_icon}</span>Subscribe</a>
+              <a class="nc-button nc-button-ghost" href="{nostr}">Follow on nostr</a>
+            </nav>
           </div>
         </header>"#,
         avatar = attr(&owner.avatar_url(&app.config.base_url)),
         feed = attr(&app.config.feed_url(owner.user)),
         feed_icon = ICON_FEED,
         nostr = attr(&format!("nostr:{}", owner.npub)),
-        name = html_escape::encode_text(&owner.site_name()),
+        name = owner.site_name_html(),
     )
 }
 
@@ -3419,7 +3419,7 @@ pub fn serve_home_feed(app: &Notecrumbs) -> Result<Response<Full<Bytes>>, Error>
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="description" content="{description}" />
     <link rel="preload" href="/fonts/PoetsenOne-Regular.ttf" as="font" type="font/ttf" crossorigin />
-    <link rel="stylesheet" href="/damus.css?v=21" type="text/css" />
+    <link rel="stylesheet" href="/damus.css?v=22" type="text/css" />
     <meta property="og:title" content="{og_title}" />
     <meta property="og:description" content="{description}" />
     <meta property="og:type" content="website" />
@@ -3705,7 +3705,7 @@ pub fn serve_note_html(
     <link rel="canonical" href="{canonical_url}" />
     {feed_link}
     <link rel="preload" href="/fonts/PoetsenOne-Regular.ttf" as="font" type="font/ttf" crossorigin />
-    <link rel="stylesheet" href="/damus.css?v=21" type="text/css" />
+    <link rel="stylesheet" href="/damus.css?v=22" type="text/css" />
     <meta property="og:title" content="{og_title}" />
     <meta property="og:description" content="{og_description}" />
     <meta property="og:type" content="{og_type}" />

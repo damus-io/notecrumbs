@@ -13,7 +13,8 @@ use std::time::Duration;
 
 /// Default relays the gateway pool starts with.
 const DEFAULTS: usize = 3;
-/// Relays only reachable through relay hints in a contact list.
+/// Relays only hints point at: the follows in the contact list, and the
+/// profile's own relay list (`hinted[0]` write, `hinted[1]` read).
 const HINTED: usize = 5;
 /// Follows in the profile's contact list, spread over the hinted relays.
 const FOLLOWS: usize = 30;
@@ -173,7 +174,10 @@ fn build_world(net: &Net) -> World {
         .sign_with_keys(&author)
         .unwrap();
     let relay_list = EventBuilder::new(Kind::RelayList, "")
-        .tags([tag(&["r", &net.defaults[0].url])])
+        .tags([
+            tag(&["r", &net.hinted[0].url, "write"]),
+            tag(&["r", &net.hinted[1].url, "read"]),
+        ])
         .sign_with_keys(&author)
         .unwrap();
 
@@ -301,4 +305,10 @@ async fn gateway_request_fanout() {
     // refresh is due.
     assert_eq!(r.note_png_after_html.reqs, 0);
     assert_eq!(r.note_repeat_10.reqs, 0);
+    // A profile is fetched from the default relays and its own write relay,
+    // not its read relay or the relays its follows write to...
+    assert_eq!(r.profile_cold.relays, DEFAULTS + 1);
+    // ...and those don't stay in the way of the next profile.
+    assert_eq!(r.profile_other.relays, DEFAULTS);
+    assert_eq!(r.pool_relays, DEFAULTS + 1);
 }

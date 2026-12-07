@@ -146,8 +146,12 @@ impl RelayPool {
         Ok(())
     }
 
-    /// Stream events from relays, returning RelayEvent which includes source relay URL.
+    /// Stream events from `relays`, returning RelayEvent which includes source relay URL.
     /// Takes a single Filter - callers should combine filters before calling.
+    ///
+    /// An empty `relays` means the default relays, never every relay in the
+    /// pool: the pool also holds relays earlier requests' hints added, and
+    /// a query sent to all of them grows with every hint ever seen.
     pub async fn stream_events(
         &self,
         filter: Filter,
@@ -155,17 +159,18 @@ impl RelayPool {
         timeout: Duration,
     ) -> Result<BoxedStream<RelayEvent>, Error> {
         self.stats.lock().await.stream_calls += 1;
-        if relays.is_empty() {
-            Ok(self
-                .client
-                .stream_events_with_source(filter, timeout)
-                .await?)
+        let relays = if relays.is_empty() {
+            self.default_relays()
         } else {
-            Ok(self
-                .client
-                .stream_events_from_with_source(relays.to_vec(), filter, timeout)
-                .await?)
+            relays
+        };
+        if relays.is_empty() {
+            return Err(Error::Generic("no relays to fetch from".to_string()));
         }
+        Ok(self
+            .client
+            .stream_events_from_with_source(relays.to_vec(), filter, timeout)
+            .await?)
     }
 
     pub async fn relay_stats(&self) -> (RelayStats, usize) {

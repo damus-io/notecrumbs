@@ -8,10 +8,7 @@ use egui::{
     Color32, FontFamily, FontId, Mesh, Rect, RichText, Rounding, Shape, TextureHandle, Vec2,
     Visuals,
 };
-use nostr::event::{
-    kind::Kind,
-    tag::{TagKind, TagStandard},
-};
+use nostr::event::kind::Kind;
 use nostr::nips::nip01::Coordinate;
 use nostr::{RelayUrl, SingleLetterTag, Timestamp};
 use nostr_sdk::async_utility::futures_util::StreamExt;
@@ -22,7 +19,7 @@ use nostrdb::{
     Block, BlockType, Blocks, FilterElement, FilterField, IngestMetadata, Mention, Ndb, Note,
     NoteKey, ProfileKey, ProfileRecord, Transaction,
 };
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::SystemTime;
 use tokio::time::{timeout, Duration};
@@ -367,10 +364,6 @@ pub async fn find_note(
 
         // Collect all responding relays, then prioritize after stream exhausts.
         while let Some(relay_event) = streamed_events.next().await {
-            if let Err(err) = ensure_relay_hints(&relay_pool, &relay_event.event).await {
-                warn!("failed to apply relay hints: {err}");
-            }
-
             debug!("processing event {:?}", relay_event.event);
             let relay_url = relay_event.relay_url();
             let ingest_meta = relay_url
@@ -452,8 +445,6 @@ async fn fetch_profile_metadata(
     };
 
     // Process all returned events - nostrdb handles deduplication and keeps newest.
-    // Note: we skip ensure_relay_hints here because kind 0 profile metadata doesn't
-    // contain relay hints (unlike kind 1 notes which may have 'r' tags).
     while let Some(relay_event) = stream.next().await {
         let ingest_meta = relay_event
             .relay_url()
@@ -820,119 +811,87 @@ pub async fn fetch_note_stats(
     Ok(())
 }
 
-fn collect_relay_hints(event: &Event) -> Vec<RelayUrl> {
-    let mut relays = Vec::new();
-    for tag in event.tags.iter() {
-        let candidate = match tag.kind() {
-            TagKind::Relay | TagKind::Relays => tag.content(),
-            TagKind::SingleLetter(letter) if letter.as_char() == 'r' => tag.content(),
-            _ if event.kind == Kind::ContactList => {
-                if let Some(TagStandard::PublicKey {
-                    relay_url: Some(url),
-                    ..
-                }) = tag.as_standardized()
-                {
-                    Some(url.as_str())
-                } else {
-                    tag.as_slice().get(2).map(|value| value.as_str())
-                }
-            }
-            _ => None,
-        };
+/// Most of a profile's own NIP-65 write relays a profile fetch adds to the
+/// default relays.
+const MAX_PROFILE_WRITE_RELAYS: usize = 4;
 
-        let Some(url) = candidate else {
-            continue;
-        };
-
-        if url.is_empty() {
-            continue;
-        }
-
-        match RelayUrl::parse(url) {
-            Ok(relay) => relays.push(relay),
-            Err(err) => warn!("ignoring invalid relay hint {}: {}", url, err),
-        }
-    }
-    relays
-}
-
-async fn ensure_relay_hints(relay_pool: &Arc<RelayPool>, event: &Event) -> Result<()> {
-    let hints = collect_relay_hints(event);
-    if hints.is_empty() {
-        return Ok(());
-    }
-    relay_pool.ensure_relays(hints).await
-}
-
+/// The relays a profile's feed is fetched from: the default relays plus up
+/// to [`MAX_PROFILE_WRITE_RELAYS`] of the profile's own write relays, from
+/// its newest kind 10002 (fetched from the default relays first, else the
+/// one nostrdb already has).
+///
+/// Only the profile's own relay list counts. The relay hints in its contact
+/// list say where the people it *follows* write, and its notes' tags aren't
+/// relay hints at all; taking either as targets, and keeping them in the
+/// pool, used to send every later profile fetch to every relay any profile
+/// ever pointed at.
 async fn collect_profile_relays(
     relay_pool: Arc<RelayPool>,
     ndb: Ndb,
     pubkey: [u8; 32],
 ) -> Result<Vec<RelayUrl>> {
-    relay_pool
-        .ensure_relays(relay_pool.default_relays().iter().cloned())
-        .await?;
-
-    let mut known: HashSet<String> = relay_pool
-        .default_relays()
-        .iter()
-        .map(|url| url.to_string())
-        .collect();
-    let mut targets = relay_pool.default_relays().to_vec();
-
-    let author_ref = [&pubkey];
+    let defaults = relay_pool.default_relays().to_vec();
 
     let relay_filter = convert_filter(
         &nostrdb::Filter::new()
-            .authors(author_ref)
+            .authors([&pubkey])
             .kinds([Kind::RelayList.as_u16() as u64])
             .limit(1)
             .build(),
     );
 
-    let contact_filter = convert_filter(
-        &nostrdb::Filter::new()
-            .authors(author_ref)
-            .kinds([Kind::ContactList.as_u16() as u64])
-            .limit(1)
-            .build(),
-    );
-
-    // Process each filter separately since stream_events now takes a single filter
-    for filter in [relay_filter, contact_filter] {
-        let mut stream = relay_pool
-            .stream_events(filter, &[], Duration::from_millis(2000))
-            .await?;
-
-        while let Some(relay_event) = stream.next().await {
-            let ingest_meta = relay_event
-                .relay_url()
-                .map(|url| IngestMetadata::new().relay(url.as_str()))
-                .unwrap_or_else(IngestMetadata::new);
-            if let Err(err) = ndb.process_event_with(&relay_event.event.as_json(), ingest_meta) {
-                error!("error processing relay discovery event: {err}");
-            }
-
-            let hints = collect_relay_hints(&relay_event.event);
-            if hints.is_empty() {
-                continue;
-            }
-
-            let mut fresh = Vec::new();
-            for hint in hints {
-                let key = hint.to_string();
-                if known.insert(key) {
-                    targets.push(hint.clone());
-                    fresh.push(hint);
-                }
-            }
-
-            if !fresh.is_empty() {
-                relay_pool.ensure_relays(fresh).await?;
-            }
+    let mut newest: Option<Event> = None;
+    let mut stream = relay_pool
+        .stream_events(relay_filter, &defaults, Duration::from_millis(2000))
+        .await?;
+    while let Some(relay_event) = stream.next().await {
+        let ingest_meta = relay_event
+            .relay_url()
+            .map(|url| IngestMetadata::new().relay(url.as_str()))
+            .unwrap_or_else(IngestMetadata::new);
+        if let Err(err) = ndb.process_event_with(&relay_event.event.as_json(), ingest_meta) {
+            error!("error processing relay list event: {err}");
+        }
+        if newest
+            .as_ref()
+            .is_none_or(|n| relay_event.event.created_at > n.created_at)
+        {
+            newest = Some(relay_event.event);
         }
     }
 
+    let mut targets = defaults;
+    let mut add = |url: &str| {
+        if targets.len() >= relay_pool.default_relays().len() + MAX_PROFILE_WRITE_RELAYS {
+            return;
+        }
+        match RelayUrl::parse(url.trim()) {
+            Ok(relay) if !targets.contains(&relay) => targets.push(relay),
+            Ok(_) => {}
+            Err(err) => debug!("ignoring relay list entry {url}: {err}"),
+        }
+    };
+    match newest {
+        Some(event) => {
+            for (url, marker) in nostr::nips::nip65::extract_relay_list(&event) {
+                if marker != &Some(nostr::nips::nip65::RelayMetadata::Read) {
+                    add(url.as_str());
+                }
+            }
+        }
+        None => {
+            // Nothing on the wire (or it's slow); use the stored list, read
+            // in place.
+            let txn = Transaction::new(&ndb)?;
+            if let Some(list) = crate::index_sync::newest_relay_list(&ndb, &txn, &pubkey) {
+                for tag in crate::index_sync::relay_tags(&list).filter(|t| t.is_write()) {
+                    add(tag.url);
+                }
+            };
+        }
+    }
+
+    relay_pool.ensure_relays(targets.iter().cloned()).await?;
     Ok(targets)
 }
 
@@ -963,9 +922,6 @@ async fn stream_profile_feed_once(
     let mut fetched = 0usize;
 
     while let Some(relay_event) = stream.next().await {
-        if let Err(err) = ensure_relay_hints(&relay_pool, &relay_event.event).await {
-            warn!("failed to apply relay hints: {err}");
-        }
         let ingest_meta = relay_event
             .relay_url()
             .map(|url| IngestMetadata::new().relay(url.as_str()))

@@ -341,6 +341,36 @@ pub(crate) mod fake_relay {
         pub reqs: Arc<Mutex<Vec<String>>>,
         pub connections: Arc<AtomicUsize>,
         hangup: Arc<Notify>,
+        /// Events this relay holds; each `REQ` gets the ones its filter
+        /// matches before its reply. Empty unless a test [`serve`]s some.
+        ///
+        /// [`serve`]: Self::serve
+        events: Arc<Mutex<Vec<Value>>>,
+    }
+
+    /// Whether `event` matches a NIP-01 `filter` (ids, authors, kinds,
+    /// `#x` tags, since, until), enough of one for request-time tests.
+    fn matches(filter: &Value, event: &Value) -> bool {
+        let Some(filter) = filter.as_object() else {
+            return false;
+        };
+        filter.iter().all(|(key, want)| {
+            let any = |have: &Value| want.as_array().is_some_and(|w| w.contains(have));
+            match key.as_str() {
+                "ids" => any(&event["id"]),
+                "authors" => any(&event["pubkey"]),
+                "kinds" => any(&event["kind"]),
+                "since" => event["created_at"].as_u64() >= want.as_u64(),
+                "until" => event["created_at"].as_u64() <= want.as_u64(),
+                "limit" => true,
+                tag if tag.starts_with('#') => event["tags"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|t| t[0].as_str() == Some(&tag[1..]) && any(&t[1])),
+                _ => true,
+            }
+        })
     }
 
     impl FakeRelay {
@@ -360,12 +390,19 @@ pub(crate) mod fake_relay {
             let reqs = Arc::new(Mutex::new(Vec::new()));
             let connections = Arc::new(AtomicUsize::new(0));
             let hangup = Arc::new(Notify::new());
+            let events = Arc::new(Mutex::new(Vec::new()));
             let reply = Arc::new(reply);
-            let (r, c, h) = (reqs.clone(), connections.clone(), hangup.clone());
+            let (r, c, h, e) = (
+                reqs.clone(),
+                connections.clone(),
+                hangup.clone(),
+                events.clone(),
+            );
             tokio::spawn(async move {
                 while let Ok((stream, _)) = listener.accept().await {
                     let n = c.fetch_add(1, Ordering::SeqCst);
-                    let (reqs, reply, hangup) = (r.clone(), reply.clone(), h.clone());
+                    let (reqs, reply, hangup, events) =
+                        (r.clone(), reply.clone(), h.clone(), e.clone());
                     tokio::spawn(async move {
                         // tungstenite's callback signature fixes the error type.
                         #[allow(clippy::result_large_err)]
@@ -396,6 +433,22 @@ pub(crate) mod fake_relay {
                                 continue;
                             }
                             let sub = frame[1].clone();
+                            let matching: Vec<Value> = {
+                                let events = events.lock().unwrap();
+                                let limit = frame[2]["limit"].as_u64().unwrap_or(u64::MAX);
+                                events
+                                    .iter()
+                                    .filter(|ev| matches(&frame[2], ev))
+                                    .take(limit as usize)
+                                    .cloned()
+                                    .collect()
+                            };
+                            for ev in matching {
+                                let out = serde_json::json!(["EVENT", sub, ev]);
+                                if ws.send(Message::Text(out.to_string())).await.is_err() {
+                                    return;
+                                }
+                            }
                             let n = {
                                 let mut reqs = reqs.lock().unwrap();
                                 reqs.push(frame[2].to_string());
@@ -420,7 +473,14 @@ pub(crate) mod fake_relay {
                 reqs,
                 connections,
                 hangup,
+                events,
             }
+        }
+
+        /// Hold `event` (its JSON), so `REQ`s whose filter matches it get it.
+        pub fn serve(&self, event_json: &str) {
+            let event = serde_json::from_str(event_json).expect("event json");
+            self.events.lock().unwrap().push(event);
         }
 
         /// Drop every open connection without a close handshake, as a

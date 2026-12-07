@@ -32,6 +32,8 @@ mod config;
 mod error;
 mod feed;
 mod fonts;
+#[cfg(test)]
+mod gateway_fanout;
 mod gradient;
 mod html;
 mod index_page;

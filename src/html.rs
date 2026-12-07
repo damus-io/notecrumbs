@@ -2368,7 +2368,7 @@ fn profile_style_page(head: &ProfileHead<'_>, body: &str) -> String {
     let theme_color = html_escape::encode_double_quoted_attribute(head.theme_color);
     format!(
         "<!DOCTYPE html>\n\
-<html lang=\"en\">\n  <head>\n    <meta charset=\"UTF-8\" />\n    <title>{page_title}</title>\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <meta name=\"description\" content=\"{description}\" />\n    {robots}\n    <link rel=\"canonical\" href=\"{canonical_url}\" />\n    {feed_link}\n    <link rel=\"preload\" href=\"/fonts/PoetsenOne-Regular.ttf\" as=\"font\" type=\"font/ttf\" crossorigin />\n    <link rel=\"stylesheet\" href=\"/damus.css?v=20\" type=\"text/css\" />\n    <meta property=\"og:title\" content=\"{title_attr}\" />\n    <meta property=\"og:description\" content=\"{description}\" />\n    <meta property=\"og:type\" content=\"{og_type}\" />\n    <meta property=\"og:url\" content=\"{canonical_url}\" />\n    <meta property=\"og:image\" content=\"{og_image}\" />\n    <meta property=\"og:image:alt\" content=\"{og_image_alt}\" />\n    <meta property=\"og:image:height\" content=\"600\" />\n    <meta property=\"og:image:width\" content=\"1200\" />\n    <meta property=\"og:image:type\" content=\"image/png\" />\n    <meta property=\"og:site_name\" content=\"{site_name}\" />\n    <meta name=\"twitter:card\" content=\"summary_large_image\" />\n    <meta name=\"twitter:title\" content=\"{title_attr}\" />\n    <meta name=\"twitter:description\" content=\"{description}\" />\n    <meta name=\"twitter:image\" content=\"{og_image}\" />\n    <meta name=\"theme-color\" content=\"{theme_color}\" />\n  </head>\n  {body}\n</html>\n",
+<html lang=\"en\">\n  <head>\n    <meta charset=\"UTF-8\" />\n    <title>{page_title}</title>\n    <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\" />\n    <meta name=\"description\" content=\"{description}\" />\n    {robots}\n    <link rel=\"canonical\" href=\"{canonical_url}\" />\n    {feed_link}\n    <link rel=\"preload\" href=\"/fonts/PoetsenOne-Regular.ttf\" as=\"font\" type=\"font/ttf\" crossorigin />\n    <link rel=\"stylesheet\" href=\"/damus.css?v=21\" type=\"text/css\" />\n    <meta property=\"og:title\" content=\"{title_attr}\" />\n    <meta property=\"og:description\" content=\"{description}\" />\n    <meta property=\"og:type\" content=\"{og_type}\" />\n    <meta property=\"og:url\" content=\"{canonical_url}\" />\n    <meta property=\"og:image\" content=\"{og_image}\" />\n    <meta property=\"og:image:alt\" content=\"{og_image_alt}\" />\n    <meta property=\"og:image:height\" content=\"600\" />\n    <meta property=\"og:image:width\" content=\"1200\" />\n    <meta property=\"og:image:type\" content=\"image/png\" />\n    <meta property=\"og:site_name\" content=\"{site_name}\" />\n    <meta name=\"twitter:card\" content=\"summary_large_image\" />\n    <meta name=\"twitter:title\" content=\"{title_attr}\" />\n    <meta name=\"twitter:description\" content=\"{description}\" />\n    <meta name=\"twitter:image\" content=\"{og_image}\" />\n    <meta name=\"theme-color\" content=\"{theme_color}\" />\n  </head>\n  {body}\n</html>\n",
     )
 }
 
@@ -2717,6 +2717,27 @@ const GATEWAY_THEME_COLOR: &str = "#bd66ff";
 const PERSONAL_THEME_COLOR: &str = "#101114";
 
 const ICON_FEED: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M5 11a8 8 0 0 1 8 8M5 4a15 15 0 0 1 15 15"/><circle cx="6" cy="18" r="1.5" fill="currentColor" stroke="none"/></svg>"#;
+const ICON_GLOBE: &str = r#"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>"#;
+
+/// The domain of a NIP-05 identifier (`name@domain`, `_@domain`, or a bare
+/// `domain`), if it is a plain hostname: ASCII letters, digits, `-` and
+/// `.`, with at least one dot and no empty label. Anything else (ports,
+/// paths, userinfo, IDN) is `None`, so it never becomes a link.
+fn nip05_domain(nip05: &str) -> Option<&str> {
+    let nip05 = nip05.trim();
+    let domain = nip05.rsplit_once('@').map_or(nip05, |(_, domain)| domain);
+    let valid = domain.len() <= 253
+        && domain.contains('.')
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        });
+    valid.then_some(domain)
+}
 
 /// The personal-mode owner as the site's identity: who the top bar, titles
 /// and `og:site_name` speak for. Borrows the owner's kind 0 straight from
@@ -2753,6 +2774,15 @@ impl<'a> OwnerSite<'a> {
             .ok()
             .and_then(|rec| rec.record().profile());
         Some(OwnerSite::new(user, profile))
+    }
+
+    /// The owner's home domain, from their kind-0 NIP-05 (`jb55@jb55.com`
+    /// gives `jb55.com`). It is the owner's own claim; personal mode never
+    /// fetches, so it isn't verified against the domain's nostr.json.
+    fn home_domain(&self) -> Option<&'a str> {
+        self.profile
+            .and_then(|profile| profile.nip05())
+            .and_then(nip05_domain)
     }
 
     /// The site's name: the owner's display name, or their abbreviated npub
@@ -2845,6 +2875,35 @@ fn render_personal_body(
     let feed = attr(&app.config.feed_url(owner.user));
     let avatar = attr(&owner.avatar_url(base_url));
     let name = html_escape::encode_text(&owner.site_name()).into_owned();
+    // A way back to the owner's own site, from their NIP-05 domain: the
+    // first action in the top bar, and a footer link.
+    let home_site = owner.home_domain().map(|domain| {
+        let label = html_escape::encode_double_quoted_attribute(domain).into_owned();
+        let href = attr(&format!("https://{domain}/"));
+        format!(r#"href="{href}" rel="me" aria-label="{label}""#)
+    });
+    let home_label = owner
+        .home_domain()
+        .map(|domain| html_escape::encode_text(domain).into_owned())
+        .unwrap_or_default();
+    let home_nav = home_site
+        .as_deref()
+        .map(|link| {
+            format!(
+                r#"<a class="nc-nav-link nc-nav-home" {link}><span class="nc-nav-icon" aria-hidden="true">{ICON_GLOBE}</span><span class="nc-nav-label">{home_label}</span></a>"#
+            )
+        })
+        .unwrap_or_default();
+    let home_footer = home_site
+        .as_deref()
+        .map(|link| {
+            format!(
+                r#"<a {link}>{home_label}</a>
+        <span aria-hidden="true">·</span>
+        "#
+            )
+        })
+        .unwrap_or_default();
     // The owner's banner (or avatar), blurred into a fixed backdrop so the
     // whole site takes on their colours.
     let ambient = owner
@@ -2866,7 +2925,7 @@ fn render_personal_body(
           <span class="nc-brand-name">{name}</span>
         </a>
         <nav class="nc-nav" aria-label="Primary">
-          <a class="nc-nav-link" href="{feed}"><span class="nc-nav-icon" aria-hidden="true">{feed_icon}</span><span class="nc-nav-label">Feed</span></a>
+          {home_nav}<a class="nc-nav-link" href="{feed}"><span class="nc-nav-icon" aria-hidden="true">{feed_icon}</span><span class="nc-nav-label">Feed</span></a>
         </nav>
       </div>
     </header>
@@ -2879,7 +2938,7 @@ fn render_personal_body(
         <span class="nc-footer-name">{name}</span>
       </a>
       <div class="nc-footer-links">
-        <a href="{feed}">Atom feed</a>
+        {home_footer}<a href="{feed}">Atom feed</a>
         <span aria-hidden="true">·</span>
         <a href="https://github.com/damus-io/notecrumbs" target="_blank" rel="noopener noreferrer">Rendered by notecrumbs</a>
       </div>
@@ -2928,11 +2987,15 @@ fn build_owner_masthead_html(app: &Notecrumbs, txn: &Transaction, owner: &OwnerS
     }
     if let Some(nip05) = nonblank(profile.and_then(|p| p.nip05())) {
         // `_@domain` is the domain's own identity; show just the domain.
-        let shown = nip05.strip_prefix("_@").unwrap_or(nip05);
-        meta.push(format!(
-            r#"<span class="nc-masthead-nip05">{}</span>"#,
-            html_escape::encode_text(shown)
-        ));
+        let shown = html_escape::encode_text(nip05.strip_prefix("_@").unwrap_or(nip05));
+        // A NIP-05 whose domain is a plain hostname links to that domain.
+        meta.push(match nip05_domain(nip05) {
+            Some(domain) => format!(
+                r#"<a class="nc-masthead-nip05" href="{}" rel="me noopener noreferrer" target="_blank">{shown}</a>"#,
+                attr(&format!("https://{domain}/"))
+            ),
+            None => format!(r#"<span class="nc-masthead-nip05">{shown}</span>"#),
+        });
     }
     let meta_html = if meta.is_empty() {
         String::new()
@@ -3333,7 +3396,7 @@ pub fn serve_home_feed(app: &Notecrumbs) -> Result<Response<Full<Bytes>>, Error>
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="description" content="{description}" />
     <link rel="preload" href="/fonts/PoetsenOne-Regular.ttf" as="font" type="font/ttf" crossorigin />
-    <link rel="stylesheet" href="/damus.css?v=20" type="text/css" />
+    <link rel="stylesheet" href="/damus.css?v=21" type="text/css" />
     <meta property="og:title" content="{og_title}" />
     <meta property="og:description" content="{description}" />
     <meta property="og:type" content="website" />
@@ -3619,7 +3682,7 @@ pub fn serve_note_html(
     <link rel="canonical" href="{canonical_url}" />
     {feed_link}
     <link rel="preload" href="/fonts/PoetsenOne-Regular.ttf" as="font" type="font/ttf" crossorigin />
-    <link rel="stylesheet" href="/damus.css?v=20" type="text/css" />
+    <link rel="stylesheet" href="/damus.css?v=21" type="text/css" />
     <meta property="og:title" content="{og_title}" />
     <meta property="og:description" content="{og_description}" />
     <meta property="og:type" content="{og_type}" />
@@ -3759,6 +3822,26 @@ mod tests {
                 r#"thanks <a class="damus-mention-chip" href="/{alice_npub}"><img src="https://example.com/alice.jpg" alt="" width="20" height="20" /><span>alice</span></a>!"#
             )
         );
+    }
+
+    /// A NIP-05 links home only when its domain is a plain hostname.
+    #[test]
+    fn nip05_domain_takes_plain_hostnames_only() {
+        assert_eq!(nip05_domain("_@jb55.com"), Some("jb55.com"));
+        assert_eq!(nip05_domain(" jb55@jb55.com "), Some("jb55.com"));
+        assert_eq!(nip05_domain("notes.jb55.com"), Some("notes.jb55.com"));
+        for bad in [
+            "jb55@localhost",
+            "a@evil.com/path",
+            "a@evil.com:8080",
+            "a@-x.com",
+            "a@x..com",
+            "a@\"x.com",
+            "a@exa mple.com",
+            "",
+        ] {
+            assert_eq!(nip05_domain(bad), None, "{bad}");
+        }
     }
 
     /// Before the owner's kind 0 syncs, the site is named by their

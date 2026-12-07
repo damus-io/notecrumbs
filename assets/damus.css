@@ -1468,6 +1468,16 @@ body.nc-personal .damus-card {
   text-decoration: none;
 }
 
+/* The owner's own site (their NIP-05 domain): the main action, outlined */
+.nc-nav-home {
+  color: var(--damus-text);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.16);
+}
+
+.nc-nav-home:hover {
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.28);
+}
+
 .nc-nav-icon {
   display: inline-flex;
   width: 18px;

@@ -245,7 +245,10 @@ struct Report {
     note_cold: Cost,
     note_png_after_html: Cost,
     note_repeat_10: Cost,
-    miss_3: Cost,
+    miss_first: Cost,
+    miss_repeat_2: Cost,
+    empty_profile_first: Cost,
+    empty_profile_repeat_2: Cost,
     profile_cold: Cost,
     profile_other: Cost,
     pool_relays: usize,
@@ -267,8 +270,14 @@ async fn run(prefix: &str) -> Report {
     let missing = nostr::nips::nip19::Nip19Event::new(EventId::from_slice(&[9u8; 32]).unwrap())
         .to_bech32()
         .unwrap();
-    let misses: Vec<String> = (0..3).map(|_| format!("/{missing}")).collect();
-    let miss_3 = measure(&app, &net, &misses).await;
+    let miss_first = measure(&app, &net, &[format!("/{missing}")]).await;
+    let misses: Vec<String> = (0..2).map(|_| format!("/{missing}")).collect();
+    let miss_repeat_2 = measure(&app, &net, &misses).await;
+
+    let nobody = Keys::generate().public_key().to_bech32().unwrap();
+    let empty_profile_first = measure(&app, &net, &[format!("/{nobody}")]).await;
+    let empties: Vec<String> = (0..2).map(|_| format!("/{nobody}")).collect();
+    let empty_profile_repeat_2 = measure(&app, &net, &empties).await;
 
     let npub = world.author.public_key().to_bech32().unwrap();
     let profile_cold = measure(&app, &net, &[format!("/{npub}")]).await;
@@ -280,7 +289,10 @@ async fn run(prefix: &str) -> Report {
         note_cold,
         note_png_after_html,
         note_repeat_10,
-        miss_3,
+        miss_first,
+        miss_repeat_2,
+        empty_profile_first,
+        empty_profile_repeat_2,
         profile_cold,
         profile_other,
         pool_relays,
@@ -291,12 +303,16 @@ async fn run(prefix: &str) -> Report {
 async fn gateway_request_fanout() {
     let r = run("gateway-fanout").await;
     eprintln!(
-        "fanout: note cold {:?}, png after html {:?}, note x10 {:?}, miss x3 {:?}, \
-         profile cold {:?}, second profile {:?}, pool relays {}",
+        "fanout: note cold {:?}, png after html {:?}, note x10 {:?}, miss {:?} then x2 {:?}, \
+         empty profile {:?} then x2 {:?}, profile cold {:?}, second profile {:?}, \
+         pool relays {}",
         r.note_cold,
         r.note_png_after_html,
         r.note_repeat_10,
-        r.miss_3,
+        r.miss_first,
+        r.miss_repeat_2,
+        r.empty_profile_first,
+        r.empty_profile_repeat_2,
         r.profile_cold,
         r.profile_other,
         r.pool_relays
@@ -305,6 +321,12 @@ async fn gateway_request_fanout() {
     // refresh is due.
     assert_eq!(r.note_png_after_html.reqs, 0);
     assert_eq!(r.note_repeat_10.reqs, 0);
+    // A miss is fetched once, then remembered: a dead link crawled over and
+    // over, or a profile with nothing posted, doesn't go back to the relays.
+    assert_eq!(r.miss_first.reqs, DEFAULTS);
+    assert_eq!(r.miss_repeat_2.reqs, 0);
+    assert!(r.empty_profile_first.reqs > 0);
+    assert_eq!(r.empty_profile_repeat_2.reqs, 0);
     // A profile is fetched from the default relays and its own write relay,
     // not its read relay or the relays its follows write to...
     assert_eq!(r.profile_cold.relays, DEFAULTS + 1);

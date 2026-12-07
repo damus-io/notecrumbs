@@ -70,6 +70,12 @@ const NOTE_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// Prune refresh tracking maps when they exceed this size (~40KB max memory each)
 const REFRESH_MAP_PRUNE_THRESHOLD: usize = 1000;
 
+/// How long a relay fetch that came back without what a page needed keeps
+/// later requests for the same page from asking the relays again. Crawlers
+/// and link previews hit a dead link over and over; one fetch per window
+/// answers them all.
+const MISS_TTL: Duration = Duration::from_secs(5 * 60);
+
 /// Tracks the state of a background refresh (used for both profiles and notes)
 enum RefreshState {
     /// Refresh currently in progress with handle to abort if stuck
@@ -106,6 +112,10 @@ pub struct Notecrumbs {
     /// the fetcher to signal completion. Uses watch instead of Notify to avoid
     /// missed-notification races.
     inflight: Arc<DashMap<[u8; 32], watch::Receiver<bool>>>,
+
+    /// When a fetch last came back missing something, per nip19 debounce
+    /// key: the negative cache [`MISS_TTL`] bounds.
+    misses: Arc<DashMap<[u8; 32], Instant>>,
 }
 
 impl Notecrumbs {
@@ -132,6 +142,7 @@ impl Notecrumbs {
             profile_refresh_state: Arc::new(DashMap::new()),
             note_refresh_state: Arc::new(DashMap::new()),
             inflight: Arc::new(DashMap::new()),
+            misses: Arc::new(DashMap::new()),
         }
     }
 }
@@ -250,6 +261,34 @@ where
             true
         }
     }
+}
+
+/// Whether a fetch for `key` came back missing data within [`MISS_TTL`].
+fn recently_missed(misses: &DashMap<[u8; 32], Instant>, key: [u8; 32]) -> bool {
+    misses
+        .get(&key)
+        .is_some_and(|missed| missed.elapsed() < MISS_TTL)
+}
+
+/// Remember that a fetch for `key` came back missing data, pruning expired
+/// misses once the map grows past [`REFRESH_MAP_PRUNE_THRESHOLD`].
+fn record_miss(misses: &DashMap<[u8; 32], Instant>, key: [u8; 32]) {
+    if misses.len() > REFRESH_MAP_PRUNE_THRESHOLD {
+        misses.retain(|_, missed| missed.elapsed() < MISS_TTL);
+    }
+    misses.insert(key, Instant::now());
+}
+
+/// Whether a refresh for `key` completed within `interval`.
+fn recently_refreshed(
+    state_map: &DashMap<[u8; 32], RefreshState>,
+    key: [u8; 32],
+    interval: Duration,
+) -> bool {
+    matches!(
+        state_map.get(&key).as_deref(),
+        Some(RefreshState::Completed(done)) if done.elapsed() < interval
+    )
 }
 
 /// Deduplicates concurrent async work for the same key.
@@ -430,13 +469,19 @@ async fn ensure_profile_feed(
                 })
             },
         );
-    } else {
+    } else if !recently_refreshed(profile_refresh_state, pubkey, PROFILE_REFRESH_INTERVAL) {
         // No cached data: must wait for relay fetch before rendering.
         // Use inflight dedup so concurrent requests for the same profile
-        // don't each fire their own relay queries.
+        // don't each fire their own relay queries. A fetch that found no
+        // notes still counts as a refresh, so a profile with none isn't
+        // refetched on every hit.
+        let state_map = profile_refresh_state.clone();
         run_inflight_deduplicated(inflight, pubkey, || async move {
-            if let Err(err) = render::fetch_profile_feed(pool, ndb, pubkey).await {
-                error!("Error fetching profile feed: {err}");
+            match render::fetch_profile_feed(pool, ndb, pubkey).await {
+                Ok(()) => {
+                    state_map.insert(pubkey, RefreshState::Completed(Instant::now()));
+                }
+                Err(err) => error!("Error fetching profile feed: {err}"),
             }
         })
         .await;
@@ -483,9 +528,18 @@ async fn fetch_on_request(
     nip19: &Nip19,
     render_data: &mut RenderData,
 ) -> Result<(), Error> {
-    // Fetch missing note/profile data from relays (deduplicated across concurrent requests)
+    // Fetch missing note/profile data from relays (deduplicated across
+    // concurrent requests), unless that came up short recently.
     if !render_data.is_complete() {
-        fetch_if_missing(&app.ndb, &app.relay_pool, &app.inflight, render_data, nip19).await;
+        let key = nip19_debounce_key(nip19);
+        if recently_missed(&app.misses, key) {
+            tracing::debug!("not refetching {nip19:?}: missed within the last {MISS_TTL:?}");
+        } else {
+            fetch_if_missing(&app.ndb, &app.relay_pool, &app.inflight, render_data, nip19).await;
+            if !render_data.is_complete() {
+                record_miss(&app.misses, key);
+            }
+        }
     }
 
     // Spawn debounced background fetch for secondary note data (unknowns, stats, replies)
@@ -1442,6 +1496,34 @@ mod tests {
         assert!(a);
         assert!(b);
         assert_eq!(work_count.load(Ordering::SeqCst), 2);
+    }
+
+    // ---- negative cache ----
+
+    #[test]
+    fn miss_is_remembered_until_it_expires() {
+        let misses = DashMap::new();
+        let key = test_key(1);
+        assert!(!recently_missed(&misses, key));
+        record_miss(&misses, key);
+        assert!(recently_missed(&misses, key));
+
+        let expired = test_key(2);
+        misses.insert(expired, Instant::now() - MISS_TTL - Duration::from_secs(1));
+        assert!(!recently_missed(&misses, expired));
+    }
+
+    #[test]
+    fn record_miss_prunes_expired_misses_past_threshold() {
+        let misses = DashMap::new();
+        let old = Instant::now() - MISS_TTL - Duration::from_secs(1);
+        for i in 0..=REFRESH_MAP_PRUNE_THRESHOLD {
+            let mut key = [0u8; 32];
+            key[..8].copy_from_slice(&(i as u64).to_le_bytes());
+            misses.insert(key, old);
+        }
+        record_miss(&misses, test_key(0xff));
+        assert_eq!(misses.len(), 1);
     }
 
     // ---- personal mode never fetches on request ----

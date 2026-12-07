@@ -30,7 +30,7 @@ Very alpha. The design is still a bit rough, but getting there:
 ## Personal index mode
 
 notecrumbs can host **your** notes as a blog: stable, human-friendly
-permalinks, an index page, an Atom feed and a sitemap, all served from a
+permalinks, an index page, Atom and JSON feeds and a sitemap, all served from a
 nostrdb that relay sync keeps fresh. There are two modes.
 
 ### personal: one user's site
@@ -106,9 +106,16 @@ first minute or so.
 | note | `/2024/01/01/a-short-note-abc12f` | `/jb55/2024/01/01/a-short-note-abc12f` |
 | article | `/2024/01/01/my-article` | `/jb55/2024/01/01/my-article` |
 | Atom feed | `/feed.xml` | `/jb55/feed.xml` |
+| JSON Feed | `/feed.json` | `/jb55/feed.json` |
 | OG image | append `.png` to any of the above | same |
 | sitemap | `/sitemap.xml` | `/sitemap.xml` |
 
+- **Feeds** list the newest 50 posts. The JSON Feed
+  ([1.1](https://jsonfeed.org/version/1.1)) also puts each post's signed event
+  and its parsed body under `_nostr: {event, blocks}` (block shapes:
+  `write_note_blocks` in `src/html.rs`), and is sent with
+  `Access-Control-Allow-Origin: *`, as are `feed.xml` and the per-note
+  `/<bech32>.json`, so other sites can read them from the browser.
 - **Notes** (kind 1) are dated by `created_at` in UTC. The slug is the first
   six words of the content, slugified, then the first 6 hex chars of the note
   id.

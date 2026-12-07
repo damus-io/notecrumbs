@@ -216,9 +216,21 @@ impl Config {
     /// The URL of `user`'s Atom feed: `{base}/feed.xml` for the personal
     /// owner, `{base}/{name}/feed.xml` for a gateway user.
     pub fn feed_url(&self, user: &IndexedUser) -> String {
+        self.user_file_url(user, "feed.xml")
+    }
+
+    /// The URL of `user`'s JSON Feed: `{base}/feed.json` for the personal
+    /// owner, `{base}/{name}/feed.json` for a gateway user.
+    pub fn json_feed_url(&self, user: &IndexedUser) -> String {
+        self.user_file_url(user, "feed.json")
+    }
+
+    /// `{base}/{file}` for the prefix-less owner, `{base}/{name}/{file}`
+    /// for a named user.
+    fn user_file_url(&self, user: &IndexedUser, file: &str) -> String {
         match &user.name {
-            Some(name) => format!("{}/{name}/feed.xml", self.base_url),
-            None => format!("{}/feed.xml", self.base_url),
+            Some(name) => format!("{}/{name}/{file}", self.base_url),
+            None => format!("{}/{file}", self.base_url),
         }
     }
 

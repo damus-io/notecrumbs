@@ -606,8 +606,8 @@ async fn serve_path(app: &Notecrumbs, target: &str) -> Result<Response<Full<Byte
         _ => {}
     }
 
-    if let Some(user) = feed_user(app, path) {
-        return feed::serve_feed(app, user);
+    if let Some(feed) = feed_request(app, path) {
+        return feed::serve_feed(app, feed.user, feed.format);
     }
 
     if let Some(response) = serve_user_index(app, path, query)? {
@@ -675,17 +675,26 @@ async fn serve_path(app: &Notecrumbs, target: &str) -> Result<Response<Full<Byte
     respond(app, &nip19, render_data, is_png, is_json)
 }
 
-/// The indexed user whose Atom feed `path` names: `/feed.xml` is the
-/// personal owner's, `/{username}/feed.xml` a gateway user's. `None` for
+/// A feed request: whose feed, in which format.
+struct FeedRequest<'a> {
+    user: &'a IndexedUser,
+    format: feed::FeedFormat,
+}
+
+/// The feed `path` names: `/feed.xml` or `/feed.json` is the personal
+/// owner's, `/{username}/feed.{xml,json}` a gateway user's. `None` for
 /// anything else, which falls through (a gateway `/feed.xml` 404s).
-fn feed_user<'a>(app: &'a Notecrumbs, path: &str) -> Option<&'a IndexedUser> {
-    match path.strip_suffix("/feed.xml")? {
+fn feed_request<'a>(app: &'a Notecrumbs, path: &str) -> Option<FeedRequest<'a>> {
+    let (dir, file) = path.rsplit_once('/')?;
+    let format = feed::FeedFormat::from_file_name(file)?;
+    let user = match dir {
         "" => app.config.owner(),
         prefix => {
             let name = prefix.strip_prefix('/').filter(|n| !n.contains('/'))?;
             app.config.user_by_prefix(Some(name))
         }
-    }
+    }?;
+    Some(FeedRequest { user, format })
 }
 
 /// Serve `/{username}` as that gateway user's index page. `Ok(None)` when
@@ -850,7 +859,7 @@ fn respond(
             .body(Full::new(Bytes::from(data)))?)
     } else if is_json {
         match render_data {
-            RenderData::Note(note_rd) => html::serve_note_json(&app.ndb, &note_rd),
+            RenderData::Note(note_rd) => html::serve_note_json(app, &note_rd),
             RenderData::Profile(_profile_rd) => Ok(Response::builder()
                 .status(StatusCode::NOT_FOUND)
                 .body(Full::new(Bytes::from("todo: profile json")))?),
@@ -2185,6 +2194,210 @@ mod tests {
         assert_eq!(entries.len(), feed::FEED_SIZE);
         assert_eq!(entries[0].0, format!("n{}", feed::FEED_SIZE + 4));
         assert_eq!(entries.last().unwrap().0, "n5");
+    }
+
+    // ---- JSON feeds ----
+
+    async fn body_json(resp: Response<Full<Bytes>>) -> serde_json::Value {
+        let body = body_string(resp).await;
+        serde_json::from_str(&body).unwrap_or_else(|err| panic!("{err}: {body}"))
+    }
+
+    /// The JSON Feed lists exactly the Atom feed's posts, as permalinks, and
+    /// carries each one's event and parsed blocks, readable cross-origin.
+    #[tokio::test]
+    async fn personal_json_feed_mirrors_the_atom_feed() {
+        let (app, owner) = personal_app_with_owner("personal-json-feed").await;
+        ingest_index_posts(&app, &owner).await;
+        let alice = Keys::generate();
+        let alice_profile = EventBuilder::metadata(
+            &Metadata::new()
+                .name("alice")
+                .picture(Url::parse("https://example.com/alice.jpg").unwrap()),
+        )
+        .sign_with_keys(&alice)
+        .expect("sign metadata");
+        ingest(&app, &alice_profile).await;
+        let alice_npub = alice.public_key().to_bech32().unwrap();
+        let quoted = sign_note(&owner, "quoted post", NOON_JAN_1_2024 - 120);
+        ingest(&app, &quoted).await;
+        let quoted_note1 = quoted.id.to_bech32().unwrap();
+        let mentioner = sign_note(
+            &owner,
+            &format!("hi nostr:{alice_npub} see https://example.com/x nostr:{quoted_note1}"),
+            NOON_JAN_1_2024 - 60,
+        );
+        ingest(&app, &mentioner).await;
+
+        let resp = serve_path(&app, "/feed.json").await.expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()[header::CONTENT_TYPE],
+            "application/feed+json; charset=utf-8"
+        );
+        assert_eq!(resp.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        let feed = body_json(resp).await;
+        assert_eq!(feed["version"], "https://jsonfeed.org/version/1.1");
+        assert_eq!(feed["title"], "nostrich's nostr notes");
+        assert_eq!(feed["home_page_url"], "https://example.com/");
+        assert_eq!(feed["feed_url"], "https://example.com/feed.json");
+        assert_eq!(feed["authors"][0]["name"], "nostrich");
+
+        // The same posts as the Atom feed, newest first, no replies.
+        let resp = serve_path(&app, "/feed.xml").await.expect("response");
+        assert_eq!(resp.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        let atom_links: Vec<String> = feed_entries(&body_string(resp).await)
+            .into_iter()
+            .map(|(_, link)| link)
+            .collect();
+        let items = feed["items"].as_array().expect("items");
+        let urls: Vec<&str> = items.iter().map(|i| i["url"].as_str().unwrap()).collect();
+        assert_eq!(urls, atom_links);
+        assert_eq!(urls.len(), 6);
+        assert_eq!(urls[0], "https://example.com/2024/01/01/my-post");
+        for item in items {
+            let url = item["url"].as_str().unwrap();
+            assert!(url.starts_with("https://example.com/2024/01/01/"), "{url}");
+            assert_eq!(item["id"], item["url"]);
+            assert!(!item["content_text"].as_str().unwrap().contains("reply"));
+            assert!(item["_nostr"]["blocks"].is_array(), "{item}");
+        }
+        let published: Vec<&str> = items
+            .iter()
+            .map(|i| i["date_published"].as_str().unwrap())
+            .collect();
+        assert!(published.windows(2).all(|w| w[0] >= w[1]), "{published:?}");
+        // Articles are titled; notes, per JSON Feed's microblog convention,
+        // are not.
+        assert_eq!(items[0]["title"], "My <Post>");
+        assert_eq!(items[0]["summary"], "what it says");
+        assert!(items[1].get("title").is_none(), "{}", items[1]);
+        assert_eq!(items[1]["content_text"], "top three");
+        assert_eq!(items[1]["date_published"], "2024-01-01T14:00:00Z");
+
+        // The note with mentions: its event, and blocks a client can render
+        // without another request.
+        let item = &items[4];
+        assert_eq!(item["_nostr"]["event"]["id"], mentioner.id.to_hex());
+        assert_eq!(item["content_text"], mentioner.content);
+        let quoted_url = format!(
+            "https://example.com{}",
+            permalink::encode_path(&stored_permalink(&app, &quoted, None))
+        );
+        assert_eq!(items[5]["url"], quoted_url.as_str());
+        let alice_href = format!("https://example.com/{alice_npub}");
+        let expected = serde_json::json!([
+            {"text": "hi "},
+            {
+                "mention": alice_npub,
+                "type": "profile",
+                "pubkey": alice.public_key().to_hex(),
+                "name": "alice",
+                "picture": "https://example.com/alice.jpg",
+                "href": alice_href,
+            },
+            {"text": " see "},
+            {"url": "https://example.com/x"},
+            {"text": " "},
+            {
+                "mention": quoted_note1,
+                "type": "note",
+                "id": quoted.id.to_hex(),
+                "href": quoted_url,
+            },
+        ]);
+        assert_eq!(item["_nostr"]["blocks"], expected);
+        // Its HTML links the mention absolutely, for readers off-site.
+        let html = item["content_html"].as_str().unwrap();
+        assert!(html.contains(&format!(r#"href="{alice_href}""#)), "{html}");
+
+        // The per-note JSON has the same blocks, also readable cross-origin.
+        let nevent = Nip19Event::new(mentioner.id).to_bech32().unwrap();
+        let resp = serve_path(&app, &format!("/{nevent}.json"))
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        let note_json = body_json(resp).await;
+        assert_eq!(note_json["parsed_content"], expected);
+        assert_eq!(note_json["note"]["id"], mentioner.id.to_hex());
+
+        // Pages advertise it beside the Atom feed.
+        let resp = serve_path(&app, "/").await.expect("response");
+        assert!(body_string(resp).await.contains(
+            r#"<link rel="alternate" type="application/feed+json" title="nostrich's nostr notes" href="https://example.com/feed.json" />"#
+        ));
+        assert_eq!(stream_calls(&app).await, 0);
+    }
+
+    /// Personal mode never fetches, so a mention of something nostrdb lacks
+    /// has no `href`.
+    #[tokio::test]
+    async fn personal_json_feed_omits_hrefs_it_cannot_serve() {
+        let (app, owner) = personal_app_with_owner("personal-json-unknown").await;
+        let stranger = Keys::generate().public_key().to_bech32().unwrap();
+        let missing = EventId::from_slice(&[7u8; 32])
+            .unwrap()
+            .to_bech32()
+            .unwrap();
+        let note = sign_note(
+            &owner,
+            &format!("nostr:{stranger} nostr:{missing}"),
+            NOON_JAN_1_2024,
+        );
+        ingest(&app, &note).await;
+
+        let feed = body_json(serve_path(&app, "/feed.json").await.expect("response")).await;
+        let blocks = feed["items"][0]["_nostr"]["blocks"]
+            .as_array()
+            .expect("blocks")
+            .clone();
+        let mentions: Vec<&serde_json::Value> = blocks
+            .iter()
+            .filter(|b| b.get("mention").is_some())
+            .collect();
+        assert_eq!(mentions.len(), 2, "{blocks:?}");
+        assert_eq!(mentions[0]["mention"], stranger.as_str());
+        assert_eq!(mentions[0]["type"], "profile");
+        assert_eq!(mentions[1]["type"], "note");
+        for mention in mentions {
+            assert!(mention.get("href").is_none(), "{mention}");
+            assert!(mention.get("name").is_none(), "{mention}");
+        }
+        assert_eq!(stream_calls(&app).await, 0);
+    }
+
+    #[tokio::test]
+    async fn gateway_json_feed_is_per_username() {
+        let jb55 = Keys::generate();
+        let users = vec![IndexedUser {
+            name: Some("jb55".to_string()),
+            pubkey: jb55.public_key().to_bytes(),
+        }];
+        let app = test_app_with_users(Mode::Gateway, "gateway-json-feed", users).await;
+        ingest_index_posts(&app, &jb55).await;
+
+        let resp = serve_path(&app, "/jb55/feed.json").await.expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.headers()[header::ACCESS_CONTROL_ALLOW_ORIGIN], "*");
+        let feed = body_json(resp).await;
+        assert_eq!(feed["title"], "nostrich");
+        assert_eq!(feed["home_page_url"], "https://example.com/jb55");
+        assert_eq!(feed["feed_url"], "https://example.com/jb55/feed.json");
+        let items = feed["items"].as_array().expect("items");
+        assert_eq!(items.len(), 4);
+        for item in items {
+            let url = item["url"].as_str().unwrap();
+            assert!(
+                url.starts_with("https://example.com/jb55/2024/01/01/"),
+                "{url}"
+            );
+        }
+
+        for path in ["/feed.json", "/bob/feed.json", "/a/jb55/feed.json"] {
+            let resp = serve_path(&app, path).await.expect("response");
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{path}");
+        }
     }
 
     // ---- site chrome: Damus on the gateway, the owner in personal mode ----

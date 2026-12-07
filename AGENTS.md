@@ -11,7 +11,7 @@
   - `backfill.rs`: parents, quotes and author profiles of synced notes, over its own connections.
   - `relay_req.rs`: one-shot REQs with a shared `RelayBackoff` for rate-limited relays.
   - `permalink.rs`: `/{prefix?}/yyyy/mm/dd/slug` build/parse/resolve.
-  - `index_page.rs`, `feed.rs`, `sitemap.rs`: index pages, Atom feeds, sitemap.
+  - `index_page.rs`, `feed.rs`, `sitemap.rs`: index pages, Atom + JSON feeds (`feed.json` items carry `_nostr` blocks from `html::write_note_blocks`), sitemap.
 - `relay_pool.rs` (nostr-sdk) is only used for gateway request-time fetching; nostrdb is the only database.
 - `serve_path(app, target)` in `main.rs` is the whole router minus hyper; tests drive it directly on a temp Ndb (`test_app_with_users`), and `personal_mode_end_to_end` covers every personal-mode route.
 

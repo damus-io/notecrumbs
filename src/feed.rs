@@ -1,9 +1,13 @@
-//! Atom feeds for indexed users: `/feed.xml` for the personal-mode owner,
-//! `/{username}/feed.xml` for a gateway user.
+//! Feeds for indexed users, as Atom (`feed.xml`) and JSON Feed 1.1
+//! (`feed.json`): `/feed.{xml,json}` for the personal-mode owner,
+//! `/{username}/feed.{xml,json}` for a gateway user.
 //!
 //! A feed lists the same posts as the user's index page (`index_page`), the
 //! newest [`FEED_SIZE`] of them, each entry identified by and linking to its
-//! permalink.
+//! permalink. Both formats render one set of [`Entry`]s; the JSON Feed's
+//! items also carry the signed event and its parsed blocks under `_nostr`,
+//! so a client off-site can render them. Feeds are public and sent with
+//! `Access-Control-Allow-Origin: *`.
 
 use crate::{
     abbrev::abbreviate, config::IndexedUser, html, index_page, permalink, sitemap::xml_escape,
@@ -12,7 +16,8 @@ use crate::{
 use http_body_util::Full;
 use hyper::{body::Bytes, header, Response, StatusCode};
 use nostrdb::{Note, Transaction};
-use std::fmt::Write;
+use std::fmt::Write as _;
+use std::io::Write as _;
 
 /// Entries per feed.
 pub const FEED_SIZE: usize = 50;
@@ -22,11 +27,36 @@ const NOTE_TITLE_LEN: usize = 80;
 
 const KIND_ARTICLE: u32 = 30023;
 
-/// The feed's own fields, as raw text; [`write_feed`] escapes them.
+/// A feed's format, named by its file: `feed.xml` or `feed.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FeedFormat {
+    Atom,
+    Json,
+}
+
+impl FeedFormat {
+    /// The format a feed path's last segment names, if it is a feed.
+    pub fn from_file_name(file: &str) -> Option<Self> {
+        match file {
+            "feed.xml" => Some(FeedFormat::Atom),
+            "feed.json" => Some(FeedFormat::Json),
+            _ => None,
+        }
+    }
+
+    fn content_type(self) -> &'static str {
+        match self {
+            FeedFormat::Atom => "application/atom+xml; charset=utf-8",
+            FeedFormat::Json => "application/feed+json; charset=utf-8",
+        }
+    }
+}
+
+/// The feed's own fields, as raw text; each writer escapes them.
 struct FeedHead<'a> {
-    /// `{base}/`, the `xml:base` that resolves the site-relative mention
-    /// links in note bodies.
+    /// `{base}/`, Atom's `xml:base`.
     base: &'a str,
+    /// This feed's own URL, in its format.
     feed_url: &'a str,
     index_url: &'a str,
     /// The feed's `<title>`: the author's name, or in personal mode the
@@ -34,6 +64,8 @@ struct FeedHead<'a> {
     title: &'a str,
     author: &'a str,
     subtitle: &'a str,
+    /// The author's profile picture, the JSON Feed's icon and avatar.
+    picture: Option<&'a str>,
     updated: u64,
 }
 
@@ -45,33 +77,45 @@ struct Entry {
     published: u64,
     updated: u64,
     summary: Option<String>,
-    /// HTML, sent as `<content type="html">`.
+    /// HTML, sent as `<content type="html">`. Mention links are absolute.
     content_html: String,
+    /// An article's header image.
+    image: Option<String>,
 }
 
-/// Serve `user`'s Atom feed.
-pub fn serve_feed(app: &Notecrumbs, user: &IndexedUser) -> Result<Response<Full<Bytes>>, Error> {
-    let xml = atom_feed(app, user)?;
+/// Serve `user`'s feed in `format`.
+pub fn serve_feed(
+    app: &Notecrumbs,
+    user: &IndexedUser,
+    format: FeedFormat,
+) -> Result<Response<Full<Bytes>>, Error> {
+    let body = feed_document(app, user, format)?;
     Ok(Response::builder()
         .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "application/atom+xml; charset=utf-8")
+        .header(header::CONTENT_TYPE, format.content_type())
         .header(header::CACHE_CONTROL, "public, max-age=300")
-        .body(Full::new(Bytes::from(xml)))?)
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .body(Full::new(Bytes::from(body)))?)
 }
 
-/// `user`'s Atom feed document.
-fn atom_feed(app: &Notecrumbs, user: &IndexedUser) -> Result<String, Error> {
+/// `user`'s feed document in `format`.
+fn feed_document(
+    app: &Notecrumbs,
+    user: &IndexedUser,
+    format: FeedFormat,
+) -> Result<Vec<u8>, Error> {
     let txn = Transaction::new(&app.ndb)?;
     let profile_rec = app.ndb.get_profile_by_pubkey(&txn, &user.pubkey).ok();
     let text = html::ProfileText::new(profile_rec.as_ref().and_then(|r| r.record().profile()));
 
-    let entries: Vec<Entry> = index_page::newest_posts(&app.ndb, &txn, &user.pubkey, FEED_SIZE)
-        .iter()
-        .map(|note| entry(app, &txn, note))
-        .collect();
+    let posts = index_page::newest_posts(&app.ndb, &txn, &user.pubkey, FEED_SIZE);
+    let entries: Vec<Entry> = posts.iter().map(|note| entry(app, &txn, note)).collect();
 
     let base = format!("{}/", app.config.base_url);
-    let feed_url = app.config.feed_url(user);
+    let feed_url = match format {
+        FeedFormat::Atom => app.config.feed_url(user),
+        FeedFormat::Json => app.config.json_feed_url(user),
+    };
     let index_url = app.config.index_url(user);
     let title = html::feed_title(&app.config, user, text.display_name);
     let head = FeedHead {
@@ -81,11 +125,21 @@ fn atom_feed(app: &Notecrumbs, user: &IndexedUser) -> Result<String, Error> {
         title: &title,
         author: text.display_name,
         subtitle: text.about,
+        picture: text.picture,
         updated: entries.iter().map(|e| e.updated).max().unwrap_or(0),
     };
-    let mut xml = String::new();
-    write_feed(&mut xml, &head, &entries);
-    Ok(xml)
+    match format {
+        FeedFormat::Atom => {
+            let mut xml = String::new();
+            write_feed(&mut xml, &head, &entries);
+            Ok(xml.into_bytes())
+        }
+        FeedFormat::Json => {
+            let mut json = Vec::new();
+            write_json_feed(&mut json, app, &txn, &head, &posts, &entries)?;
+            Ok(json)
+        }
+    }
 }
 
 /// The entry for one listed post: an article's title, summary and rendered
@@ -104,6 +158,7 @@ fn entry(app: &Notecrumbs, txn: &Transaction, note: &Note) -> Entry {
             updated: note.created_at().max(published),
             summary: nonblank(meta.summary),
             content_html: html::render_markdown(note.content()),
+            image: nonblank(meta.image),
         }
     } else {
         Entry {
@@ -112,7 +167,8 @@ fn entry(app: &Notecrumbs, txn: &Transaction, note: &Note) -> Entry {
             published: note.created_at(),
             updated: note.created_at(),
             summary: None,
-            content_html: html::note_body_html(&app.ndb, txn, note),
+            content_html: html::note_body_html(&app.ndb, txn, note, &app.config.base_url),
+            image: None,
         }
     }
 }
@@ -202,6 +258,77 @@ fn write_feed(xml: &mut String, head: &FeedHead, entries: &[Entry]) {
     xml.push_str("</feed>\n");
 }
 
+/// Write a JSON Feed 1.1 document (<https://jsonfeed.org/version/1.1>):
+/// one item per post, `entries[i]` being `posts[i]`'s entry. Notes have no
+/// `title` (JSON Feed's microblog convention); articles do. Each item's
+/// `_nostr` extension has the signed `event` and its `blocks`, the shape
+/// [`html::write_note_blocks`] documents.
+fn write_json_feed(
+    out: &mut Vec<u8>,
+    app: &Notecrumbs,
+    txn: &Transaction,
+    head: &FeedHead,
+    posts: &[Note],
+    entries: &[Entry],
+) -> Result<(), Error> {
+    debug_assert_eq!(posts.len(), entries.len());
+    out.extend_from_slice(br#"{"version":"https://jsonfeed.org/version/1.1""#);
+    json_field(out, "title", head.title)?;
+    json_field(out, "home_page_url", head.index_url)?;
+    json_field(out, "feed_url", head.feed_url)?;
+    if !head.subtitle.is_empty() {
+        json_field(out, "description", head.subtitle)?;
+    }
+    if let Some(picture) = head.picture {
+        json_field(out, "icon", picture)?;
+        json_field(out, "favicon", picture)?;
+    }
+    out.extend_from_slice(br#","authors":[{"name":"#);
+    serde_json::to_writer(&mut *out, head.author)?;
+    json_field(out, "url", head.index_url)?;
+    if let Some(picture) = head.picture {
+        json_field(out, "avatar", picture)?;
+    }
+    out.extend_from_slice(br#"}],"items":["#);
+    for (i, (note, entry)) in posts.iter().zip(entries).enumerate() {
+        if i != 0 {
+            out.push(b',');
+        }
+        out.extend_from_slice(br#"{"id":"#);
+        serde_json::to_writer(&mut *out, &entry.url)?;
+        json_field(out, "url", &entry.url)?;
+        if note.kind() == KIND_ARTICLE {
+            json_field(out, "title", &entry.title)?;
+        }
+        if let Some(summary) = &entry.summary {
+            json_field(out, "summary", summary)?;
+        }
+        json_field(out, "content_html", &entry.content_html)?;
+        json_field(out, "content_text", note.content())?;
+        if let Some(image) = &entry.image {
+            json_field(out, "image", image)?;
+        }
+        json_field(out, "date_published", &rfc3339(entry.published))?;
+        if entry.updated != entry.published {
+            json_field(out, "date_modified", &rfc3339(entry.updated))?;
+        }
+        write!(out, r#","_nostr":{{"event":{},"blocks":"#, note.json()?)?;
+        html::write_note_blocks(out, app, txn, note)?;
+        out.extend_from_slice(b"}}");
+    }
+    out.extend_from_slice(b"]}\n");
+    Ok(())
+}
+
+/// Append `,"key":"value"` to a JSON object being written.
+fn json_field(out: &mut Vec<u8>, key: &str, value: &str) -> Result<(), Error> {
+    out.push(b',');
+    serde_json::to_writer(&mut *out, key)?;
+    out.push(b':');
+    serde_json::to_writer(&mut *out, value)?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,6 +366,7 @@ mod tests {
                 title: "Will & <friends>",
                 author: "Will & <friends>",
                 subtitle: "",
+                picture: None,
                 updated: 1_704_110_400,
             },
             entries,
@@ -264,6 +392,7 @@ mod tests {
             updated: 1_704_110_400,
             summary: Some("sum & mary".to_string()),
             content_html: "<p>a &amp; b ]]> \u{1}</p>".to_string(),
+            image: None,
         }]);
         assert!(!xml.contains("]]>"), "{xml}");
         assert!(!xml.contains("<script>") && !xml.contains("<p>"), "{xml}");

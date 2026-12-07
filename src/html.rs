@@ -304,9 +304,10 @@ pub(crate) fn render_markdown(markdown: &str) -> String {
 }
 
 pub fn serve_note_json(
-    ndb: &Ndb,
+    app: &Notecrumbs,
     note_rd: &NoteAndProfileRenderData,
 ) -> Result<Response<Full<Bytes>>, Error> {
+    let ndb = &app.ndb;
     let mut body: Vec<u8> = vec![];
 
     let txn = Transaction::new(ndb)?;
@@ -316,28 +317,8 @@ pub fn serve_note_json(
         Err(_) => return Err(Error::NotFound),
     };
 
-    let note_key = match note.key() {
-        Some(note_key) => note_key,
-        None => return Err(Error::NotFound),
-    };
-
-    write!(body, "{{\"note\":{},\"parsed_content\":[", &note.json()?)?;
-
-    if let Ok(blocks) = ndb.get_blocks_by_key(&txn, note_key) {
-        for (i, block) in blocks.iter(&note).enumerate() {
-            if i != 0 {
-                write!(body, ",")?;
-            }
-            write!(
-                body,
-                "{{\"{}\":{}}}",
-                blocktype_name(&block.blocktype()),
-                serde_json::to_string(block.as_str())?
-            )?;
-        }
-    };
-
-    write!(body, "]")?;
+    write!(body, "{{\"note\":{},\"parsed_content\":", note.json()?)?;
+    write_note_blocks(&mut body, app, &txn, &note)?;
 
     if let Ok(results) = ndb.query(
         &txn,
@@ -357,8 +338,156 @@ pub fn serve_note_json(
 
     Ok(Response::builder()
         .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
         .status(StatusCode::OK)
         .body(Full::new(Bytes::from(body)))?)
+}
+
+/// Write `note`'s parsed body as a JSON array of blocks, in order, for the
+/// per-note `.json` (`parsed_content`) and the JSON Feed (`_nostr.blocks`).
+/// Each block is an object whose type is the one key of these it has:
+///
+/// - `{"text": "…"}`: plain text, newlines kept.
+/// - `{"url": "https://…"}`: a link (or image/video URL).
+/// - `{"hashtag": "nostr"}`: without the `#`.
+/// - `{"invoice": "lnbc…"}`: a lightning invoice.
+/// - `{"indexed_mention": "…"}`: an old-style `#[n]` tag reference.
+/// - `{"mention": "<bech32>", "type": …}`: a `nostr:` mention, the bech32
+///   without the scheme. `type` is `profile` (npub/nprofile), `note`
+///   (note1/nevent1), `addr` (naddr), `relay` or `secret`. A profile also
+///   has `pubkey` (hex) and, when nostrdb has their profile, `name` and
+///   `picture`; a note has `id` (hex). `href` is the absolute URL this
+///   notecrumbs serves the mention at (a profile's page, a note's permalink
+///   or bech32 page), present only when it will serve it: personal mode
+///   never fetches, so there it is omitted for what nostrdb doesn't have.
+///
+/// A note nostrdb has no blocks for is one text block of its content.
+/// Everything comes from nostrdb; nothing is fetched.
+pub(crate) fn write_note_blocks(
+    out: &mut Vec<u8>,
+    app: &Notecrumbs,
+    txn: &Transaction,
+    note: &Note,
+) -> Result<(), Error> {
+    let Some(blocks) = note
+        .key()
+        .and_then(|key| app.ndb.get_blocks_by_key(txn, key).ok())
+    else {
+        out.extend_from_slice(b"[{\"text\":");
+        serde_json::to_writer(&mut *out, note.content())?;
+        out.extend_from_slice(b"}]");
+        return Ok(());
+    };
+
+    out.push(b'[');
+    for (i, block) in blocks.iter(note).enumerate() {
+        if i != 0 {
+            out.push(b',');
+        }
+        write!(out, "{{\"{}\":", blocktype_name(&block.blocktype()))?;
+        serde_json::to_writer(&mut *out, block.as_str())?;
+        if let Some(mention) = block.as_mention() {
+            write_mention_fields(out, app, txn, &mention, block.as_str())?;
+        }
+        out.push(b'}');
+    }
+    out.push(b']');
+    Ok(())
+}
+
+/// The fields after `"mention"` in a mention block for `bech32`; see
+/// [`write_note_blocks`].
+fn write_mention_fields(
+    out: &mut Vec<u8>,
+    app: &Notecrumbs,
+    txn: &Transaction,
+    mention: &Mention,
+    bech32: &str,
+) -> Result<(), Error> {
+    match mention {
+        Mention::Pubkey(p) => write_profile_mention(out, app, txn, p.pubkey()),
+        Mention::Profile(p) => write_profile_mention(out, app, txn, p.pubkey()),
+        Mention::Note(n) => write_note_mention(out, app, txn, n.id(), bech32),
+        Mention::Event(e) => write_note_mention(out, app, txn, e.id(), bech32),
+        Mention::Addr(_) => {
+            out.extend_from_slice(b",\"type\":\"addr\"");
+            if app.config.fetch_on_demand() {
+                write_href(out, &format!("{}/{bech32}", app.config.base_url))?;
+            }
+            Ok(())
+        }
+        Mention::Relay(_) => {
+            out.extend_from_slice(b",\"type\":\"relay\"");
+            Ok(())
+        }
+        Mention::Secret(_) => {
+            out.extend_from_slice(b",\"type\":\"secret\"");
+            Ok(())
+        }
+    }
+}
+
+/// A profile mention's fields: its pubkey, the name and picture nostrdb has
+/// for it, and its page when this notecrumbs serves one.
+fn write_profile_mention(
+    out: &mut Vec<u8>,
+    app: &Notecrumbs,
+    txn: &Transaction,
+    pubkey: &[u8; 32],
+) -> Result<(), Error> {
+    write!(
+        out,
+        ",\"type\":\"profile\",\"pubkey\":\"{}\"",
+        hex::encode(pubkey)
+    )?;
+    let record = app.ndb.get_profile_by_pubkey(txn, pubkey).ok();
+    if let Some(name) = get_profile_display_name(record.as_ref()) {
+        out.extend_from_slice(b",\"name\":");
+        serde_json::to_writer(&mut *out, name)?;
+    }
+    let picture = record
+        .as_ref()
+        .and_then(|r| r.record().profile())
+        .and_then(|p| p.picture())
+        .map(str::trim)
+        .filter(|url| !url.is_empty());
+    if let Some(picture) = picture {
+        out.extend_from_slice(b",\"picture\":");
+        serde_json::to_writer(&mut *out, picture)?;
+    }
+    let served = app.config.fetch_on_demand()
+        || record.is_some()
+        || app.config.user_by_pubkey(pubkey).is_some();
+    if served {
+        write_href(out, &profile_canonical_url(app, pubkey))?;
+    }
+    Ok(())
+}
+
+/// A note mention's fields: its id, and its URL here (the permalink of a
+/// stored note by an indexed user, else its bech32 page) when this
+/// notecrumbs serves it.
+fn write_note_mention(
+    out: &mut Vec<u8>,
+    app: &Notecrumbs,
+    txn: &Transaction,
+    id: &[u8; 32],
+    bech32: &str,
+) -> Result<(), Error> {
+    write!(out, ",\"type\":\"note\",\"id\":\"{}\"", hex::encode(id))?;
+    match app.ndb.get_note_by_id(txn, id) {
+        Ok(quoted) => write_href(out, &canonical_url(&app.config, &quoted)),
+        Err(_) if app.config.fetch_on_demand() => {
+            write_href(out, &format!("{}/{bech32}", app.config.base_url))
+        }
+        Err(_) => Ok(()),
+    }
+}
+
+fn write_href(out: &mut Vec<u8>, href: &str) -> Result<(), Error> {
+    out.extend_from_slice(b",\"href\":");
+    serde_json::to_writer(&mut *out, href)?;
+    Ok(())
 }
 
 fn ends_with(haystack: &str, needle: &str) -> bool {
@@ -402,12 +531,16 @@ fn get_profile_display_name<'a>(record: Option<&ProfileRecord<'a>>) -> Option<&'
     display_name.or(username)
 }
 
+/// Render `note`'s blocks as HTML into `body`. Mention links are
+/// `{link_base}/{bech32}`: site-relative with an empty `link_base`, absolute
+/// with the site's base URL (for feeds read off-site).
 pub fn render_note_content(
     body: &mut Vec<u8>,
     note: &Note,
     blocks: &Blocks,
     ndb: &Ndb,
     txn: &Transaction,
+    link_base: &str,
 ) {
     for block in blocks.iter(note) {
         match block.blocktype() {
@@ -454,7 +587,8 @@ pub fn render_note_content(
 
                 if let Some(pk) = pubkey {
                     // Profile/pubkey mentions: a chip with their avatar and name
-                    let _ = write!(body, "{}", profile_chip_html(ndb, txn, pk, block.as_str()));
+                    let chip = profile_chip_html(ndb, txn, pk, block.as_str(), link_base);
+                    let _ = write!(body, "{chip}");
                 } else {
                     match mention {
                         // Event/note mentions: skip inline rendering (shown as embedded quotes)
@@ -464,7 +598,7 @@ pub fn render_note_content(
                         _ => {
                             let _ = write!(
                                 body,
-                                r#"<a href="/{bech32}">{abbrev}</a>"#,
+                                r#"<a href="{link_base}/{bech32}">{abbrev}</a>"#,
                                 bech32 = block.as_str(),
                                 abbrev = abbrev_str(block.as_str())
                             );
@@ -1335,7 +1469,7 @@ fn build_note_content_html(
         .and_then(|nk| app.ndb.get_blocks_by_key(txn, nk).ok());
 
     if let Some(ref blocks) = blocks {
-        render_note_content(&mut body_buf, note, blocks, &app.ndb, txn);
+        render_note_content(&mut body_buf, note, blocks, &app.ndb, txn, "");
     } else {
         let _ = write!(body_buf, "{}", html_escape::encode_text(note.content()));
     }
@@ -2012,27 +2146,34 @@ fn mention_link_html(ndb: &Ndb, txn: &Transaction, bech32: &str) -> Option<Strin
             ))
         }
     };
-    Some(profile_chip_html(ndb, txn, &pubkey, bech32))
+    Some(profile_chip_html(ndb, txn, &pubkey, bech32, ""))
 }
 
-/// A profile mention as a chip linking to `/{bech32}`: the person's avatar
-/// and display name from nostrdb, else the bundled avatar and the
-/// abbreviated bech32. Used for mentions in notes and in bios.
-fn profile_chip_html(ndb: &Ndb, txn: &Transaction, pubkey: &[u8; 32], bech32: &str) -> String {
+/// A profile mention as a chip linking to `{link_base}/{bech32}`: the
+/// person's avatar and display name from nostrdb, else the bundled avatar
+/// and the abbreviated bech32. Used for mentions in notes and in bios.
+fn profile_chip_html(
+    ndb: &Ndb,
+    txn: &Transaction,
+    pubkey: &[u8; 32],
+    bech32: &str,
+    link_base: &str,
+) -> String {
     let record = ndb.get_profile_by_pubkey(txn, pubkey).ok();
     let name = get_profile_display_name(record.as_ref())
         .map(str::to_string)
         .unwrap_or_else(|| abbrev_str(bech32));
+    let default_picture = format!("{link_base}/assets/default_pfp.jpg");
     let picture = record
         .as_ref()
         .and_then(|r| r.record().profile())
         .and_then(|p| p.picture())
         .map(str::trim)
         .filter(|url| !url.is_empty())
-        .unwrap_or("/assets/default_pfp.jpg");
+        .unwrap_or(&default_picture);
     format!(
-        r#"<a class="damus-mention-chip" href="/{bech32}"><img src="{picture}" alt="" width="20" height="20" /><span>{name}</span></a>"#,
-        bech32 = html_escape::encode_double_quoted_attribute(bech32),
+        r#"<a class="damus-mention-chip" href="{href}"><img src="{picture}" alt="" width="20" height="20" /><span>{name}</span></a>"#,
+        href = html_escape::encode_double_quoted_attribute(&format!("{link_base}/{bech32}")),
         picture = html_escape::encode_double_quoted_attribute(picture),
         name = html_escape::encode_text(&name),
     )
@@ -2972,14 +3113,15 @@ fn render_shell_body(
 
 /// A note's body as HTML: its parsed blocks (links, media, mentions) when
 /// nostrdb has them, else the escaped content. Mention links are
-/// site-relative (`/npub1…`).
-pub(crate) fn note_body_html(ndb: &Ndb, txn: &Transaction, note: &Note) -> String {
+/// `{link_base}/npub1…`: pass `""` for site-relative links on our own
+/// pages, the base URL for feeds.
+pub(crate) fn note_body_html(ndb: &Ndb, txn: &Transaction, note: &Note, link_base: &str) -> String {
     let mut body_buf = Vec::new();
     match note
         .key()
         .and_then(|nk| ndb.get_blocks_by_key(txn, nk).ok())
     {
-        Some(blocks) => render_note_content(&mut body_buf, note, &blocks, ndb, txn),
+        Some(blocks) => render_note_content(&mut body_buf, note, &blocks, ndb, txn, link_base),
         None => {
             let _ = write!(body_buf, "{}", html_escape::encode_text(note.content()));
         }
@@ -3001,14 +3143,17 @@ pub fn feed_title(config: &Config, user: &IndexedUser, name: &str) -> String {
     }
 }
 
-/// The `<link rel="alternate">` tag pointing feed readers at `user`'s Atom
-/// feed, for the `<head>` of their index, profile and post pages. `name` is
-/// the user's display name; the title is [`feed_title`].
+/// The `<link rel="alternate">` tags pointing feed readers at `user`'s Atom
+/// and JSON feeds, for the `<head>` of their index, profile and post pages.
+/// `name` is the user's display name; the title is [`feed_title`].
 fn feed_link_tag(app: &Notecrumbs, user: &IndexedUser, name: &str) -> String {
+    let title = feed_title(&app.config, user, name);
+    let title = html_escape::encode_double_quoted_attribute(&title);
     format!(
-        r#"<link rel="alternate" type="application/atom+xml" title="{title}" href="{href}" />"#,
-        title = html_escape::encode_double_quoted_attribute(&feed_title(&app.config, user, name)),
-        href = html_escape::encode_double_quoted_attribute(&app.config.feed_url(user)),
+        r#"<link rel="alternate" type="application/atom+xml" title="{title}" href="{atom}" />
+    <link rel="alternate" type="application/feed+json" title="{title}" href="{json}" />"#,
+        atom = html_escape::encode_double_quoted_attribute(&app.config.feed_url(user)),
+        json = html_escape::encode_double_quoted_attribute(&app.config.json_feed_url(user)),
     )
 }
 
@@ -3080,7 +3225,7 @@ fn build_feed_item_html(
     let time_html = html_escape::encode_text(&time_str).into_owned();
 
     let reply_html = feed_reply_html(&app.ndb, txn, note, base_url);
-    let note_body = note_body_html(&app.ndb, txn, note);
+    let note_body = note_body_html(&app.ndb, txn, note, "");
 
     let quote_refs = collect_all_quote_refs(&app.ndb, txn, note);
     let quotes_html = build_embedded_quotes_html(&app.ndb, txn, &quote_refs);
@@ -3609,7 +3754,7 @@ mod tests {
         let txn = Transaction::new(&ndb).unwrap();
         let stored = ndb.get_note_by_id(&txn, post.id()).unwrap();
         assert_eq!(
-            note_body_html(&ndb, &txn, &stored),
+            note_body_html(&ndb, &txn, &stored, ""),
             format!(
                 r#"thanks <a class="damus-mention-chip" href="/{alice_npub}"><img src="https://example.com/alice.jpg" alt="" width="20" height="20" /><span>alice</span></a>!"#
             )

@@ -311,10 +311,7 @@ async fn fetch_if_missing(
         let nip19 = nip19.clone();
         let render_data_ref = &mut *render_data;
         async move {
-            if let Err(err) = render_data_ref
-                .complete(ndb, relay_pool, nip19)
-                .await
-            {
+            if let Err(err) = render_data_ref.complete(ndb, relay_pool, nip19).await {
                 error!("Error fetching completion data: {err}");
             }
         }
@@ -1080,8 +1077,8 @@ mod tests {
     fn debounce_key_coordinate_is_deterministic() {
         use nostr::nips::nip01::Coordinate;
         let keys = Keys::generate();
-        let coord = Coordinate::new(Kind::LongFormTextNote, keys.public_key())
-            .identifier("test-article");
+        let coord =
+            Coordinate::new(Kind::LongFormTextNote, keys.public_key()).identifier("test-article");
         let nip19 = Nip19::Coordinate(Nip19Coordinate::new(coord, []));
         let key1 = nip19_debounce_key(&nip19);
         let key2 = nip19_debounce_key(&nip19);
@@ -1092,10 +1089,10 @@ mod tests {
     fn debounce_key_different_coordinates_differ() {
         use nostr::nips::nip01::Coordinate;
         let keys = Keys::generate();
-        let coord_a = Coordinate::new(Kind::LongFormTextNote, keys.public_key())
-            .identifier("article-a");
-        let coord_b = Coordinate::new(Kind::LongFormTextNote, keys.public_key())
-            .identifier("article-b");
+        let coord_a =
+            Coordinate::new(Kind::LongFormTextNote, keys.public_key()).identifier("article-a");
+        let coord_b =
+            Coordinate::new(Kind::LongFormTextNote, keys.public_key()).identifier("article-b");
         let nip19_a = Nip19::Coordinate(Nip19Coordinate::new(coord_a, []));
         let nip19_b = Nip19::Coordinate(Nip19Coordinate::new(coord_b, []));
         assert_ne!(nip19_debounce_key(&nip19_a), nip19_debounce_key(&nip19_b));
@@ -1111,7 +1108,12 @@ mod tests {
         let counter = Arc::new(AtomicUsize::new(0));
         let key = test_key(1);
 
-        let spawned = try_spawn_debounced(&state, key, Duration::from_secs(300), counting_task(counter.clone()));
+        let spawned = try_spawn_debounced(
+            &state,
+            key,
+            Duration::from_secs(300),
+            counting_task(counter.clone()),
+        );
 
         assert!(spawned);
         assert_eq!(counter.load(Ordering::SeqCst), 1);
@@ -1135,7 +1137,12 @@ mod tests {
         );
 
         let counter = Arc::new(AtomicUsize::new(0));
-        let spawned = try_spawn_debounced(&state, key, Duration::from_secs(300), counting_task(counter.clone()));
+        let spawned = try_spawn_debounced(
+            &state,
+            key,
+            Duration::from_secs(300),
+            counting_task(counter.clone()),
+        );
 
         assert!(!spawned);
         assert_eq!(counter.load(Ordering::SeqCst), 0);
@@ -1150,7 +1157,12 @@ mod tests {
         state.insert(key, RefreshState::Completed(Instant::now()));
 
         let counter = Arc::new(AtomicUsize::new(0));
-        let spawned = try_spawn_debounced(&state, key, Duration::from_secs(300), counting_task(counter.clone()));
+        let spawned = try_spawn_debounced(
+            &state,
+            key,
+            Duration::from_secs(300),
+            counting_task(counter.clone()),
+        );
 
         assert!(!spawned);
         assert_eq!(counter.load(Ordering::SeqCst), 0);
@@ -1166,7 +1178,12 @@ mod tests {
         state.insert(key, RefreshState::Completed(old_time));
 
         let counter = Arc::new(AtomicUsize::new(0));
-        let spawned = try_spawn_debounced(&state, key, Duration::from_secs(300), counting_task(counter.clone()));
+        let spawned = try_spawn_debounced(
+            &state,
+            key,
+            Duration::from_secs(300),
+            counting_task(counter.clone()),
+        );
 
         assert!(spawned);
         assert_eq!(counter.load(Ordering::SeqCst), 1);
@@ -1190,7 +1207,12 @@ mod tests {
         );
 
         let counter = Arc::new(AtomicUsize::new(0));
-        let spawned = try_spawn_debounced(&state, key, Duration::from_secs(300), counting_task(counter.clone()));
+        let spawned = try_spawn_debounced(
+            &state,
+            key,
+            Duration::from_secs(300),
+            counting_task(counter.clone()),
+        );
 
         assert!(spawned, "should retry after stuck task");
         assert_eq!(counter.load(Ordering::SeqCst), 1);
@@ -1215,7 +1237,12 @@ mod tests {
         );
 
         let counter = Arc::new(AtomicUsize::new(0));
-        let spawned = try_spawn_debounced(&state, key, Duration::from_secs(300), counting_task(counter.clone()));
+        let spawned = try_spawn_debounced(
+            &state,
+            key,
+            Duration::from_secs(300),
+            counting_task(counter.clone()),
+        );
 
         assert!(!spawned);
         assert_eq!(counter.load(Ordering::SeqCst), 0);
@@ -1260,8 +1287,18 @@ mod tests {
         let key_b = test_key(0xBB);
 
         let counter = Arc::new(AtomicUsize::new(0));
-        let spawned_a = try_spawn_debounced(&state, key_a, Duration::from_secs(300), counting_task(counter.clone()));
-        let spawned_b = try_spawn_debounced(&state, key_b, Duration::from_secs(300), counting_task(counter.clone()));
+        let spawned_a = try_spawn_debounced(
+            &state,
+            key_a,
+            Duration::from_secs(300),
+            counting_task(counter.clone()),
+        );
+        let spawned_b = try_spawn_debounced(
+            &state,
+            key_b,
+            Duration::from_secs(300),
+            counting_task(counter.clone()),
+        );
 
         assert!(spawned_a);
         assert!(spawned_b);

@@ -2739,6 +2739,12 @@ fn nip05_domain(nip05: &str) -> Option<&str> {
     valid.then_some(domain)
 }
 
+/// The owner's own site, linked from the personal top bar and footer.
+struct HomeLink {
+    href: String,
+    label: String,
+}
+
 /// The personal-mode owner as the site's identity: who the top bar, titles
 /// and `og:site_name` speak for. Borrows the owner's kind 0 straight from
 /// nostrdb for the life of the request's transaction.
@@ -2776,13 +2782,27 @@ impl<'a> OwnerSite<'a> {
         Some(OwnerSite::new(user, profile))
     }
 
-    /// The owner's home domain, from their kind-0 NIP-05 (`jb55@jb55.com`
-    /// gives `jb55.com`). It is the owner's own claim; personal mode never
-    /// fetches, so it isn't verified against the domain's nostr.json.
-    fn home_domain(&self) -> Option<&'a str> {
-        self.profile
-            .and_then(|profile| profile.nip05())
-            .and_then(nip05_domain)
+    /// Where the owner lives on the web, for the top bar's way back: their
+    /// NIP-05 domain (`jb55@jb55.com` gives `https://jb55.com/`), else
+    /// their kind-0 website. Both are the owner's own claim; personal mode
+    /// never fetches, so neither is verified.
+    fn home_link(&self) -> Option<HomeLink> {
+        let profile = self.profile?;
+        if let Some(domain) = profile.nip05().and_then(nip05_domain) {
+            return Some(HomeLink {
+                href: format!("https://{domain}/"),
+                label: domain.to_string(),
+            });
+        }
+        let website = profile.website().map(str::trim).filter(|w| !w.is_empty())?;
+        let label = website
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_end_matches('/');
+        (!label.is_empty()).then(|| HomeLink {
+            href: website_href(website),
+            label: label.to_string(),
+        })
     }
 
     /// The site's name: the owner's display name, or their abbreviated npub
@@ -2875,16 +2895,19 @@ fn render_personal_body(
     let feed = attr(&app.config.feed_url(owner.user));
     let avatar = attr(&owner.avatar_url(base_url));
     let name = html_escape::encode_text(&owner.site_name()).into_owned();
-    // A way back to the owner's own site, from their NIP-05 domain: the
+    // A way back to the owner's own site (NIP-05 domain, else website): the
     // first action in the top bar, and a footer link.
-    let home_site = owner.home_domain().map(|domain| {
-        let label = html_escape::encode_double_quoted_attribute(domain).into_owned();
-        let href = attr(&format!("https://{domain}/"));
-        format!(r#"href="{href}" rel="me" aria-label="{label}""#)
+    let home_link = owner.home_link();
+    let home_site = home_link.as_ref().map(|link| {
+        format!(
+            r#"href="{}" rel="me" aria-label="{}""#,
+            attr(&link.href),
+            attr(&link.label)
+        )
     });
-    let home_label = owner
-        .home_domain()
-        .map(|domain| html_escape::encode_text(domain).into_owned())
+    let home_label = home_link
+        .as_ref()
+        .map(|link| html_escape::encode_text(&link.label).into_owned())
         .unwrap_or_default();
     let home_nav = home_site
         .as_deref()

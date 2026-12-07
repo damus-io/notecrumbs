@@ -1330,6 +1330,10 @@ body.nc-personal {
   --nc-panel-2: #17171a;
   --nc-line: #232327;
   --nc-line-hover: #3a3a40;
+  /* Page rules (top bar, hero, timeline, footer, stats): dimmer than the
+     card outlines, and translucent so they sit as quietly on a panel as
+     on the background */
+  --nc-rule: rgba(255, 255, 255, 0.055);
   --nc-fg: #e8e5df;
   --nc-dim: #8f8a82;
   --nc-faint: #5a5650;
@@ -1429,7 +1433,7 @@ body.nc-personal .damus-reply-time {
 }
 
 body.nc-personal .damus-note-stats {
-  border-top-color: var(--nc-line);
+  border-top-color: var(--nc-rule);
 }
 
 body.nc-personal .damus-stat {
@@ -1492,7 +1496,7 @@ body.nc-personal .damus-mention-chip:hover {
   z-index: 10;
   background: rgba(10, 10, 11, 0.82);
   backdrop-filter: blur(10px);
-  border-bottom: 1px solid var(--nc-line);
+  border-bottom: 1px solid var(--nc-rule);
 }
 
 .nc-topbar-inner {
@@ -1600,20 +1604,23 @@ body.nc-personal .damus-mention-chip:hover {
 }
 
 /* Index hero, full width: the owner's banner faded into the background
-   behind a glowing avatar, their name huge in monospace with a red full
-   stop, their handle and links, their about, and outlined actions */
+   behind their avatar, their name huge in monospace with a red full stop,
+   their handle and links, their about, and outlined actions.
+
+   No radial gradients or wide glows here: over a dark, low-opacity photo
+   they span only a handful of 8-bit levels, and browsers that don't dither
+   draw each level as a visible ring around the name. */
 .nc-masthead {
   position: relative;
   width: 100vw;
   margin-left: calc(50% - 50vw);
   overflow: hidden;
-  border-bottom: 1px solid var(--nc-line);
+  border-bottom: 1px solid var(--nc-rule);
 }
 
 .nc-masthead-banner {
   position: absolute;
   inset: 0;
-  background: radial-gradient(70% 90% at 85% 20%, var(--nc-laser-soft), transparent 60%);
 }
 
 .nc-masthead-banner img {
@@ -1625,14 +1632,12 @@ body.nc-personal .damus-mention-chip:hover {
   filter: saturate(0.8);
 }
 
-/* Fade the banner out toward the bottom and behind the text */
+/* Fade the banner out toward the bottom */
 .nc-masthead-banner::after {
   content: "";
   position: absolute;
   inset: 0;
-  background:
-    radial-gradient(ellipse 60% 70% at 25% 50%, rgba(10, 10, 11, 0.88), transparent 70%),
-    linear-gradient(to bottom, rgba(10, 10, 11, 0.25) 0%, transparent 35%, var(--nc-bg));
+  background: linear-gradient(to bottom, rgba(10, 10, 11, 0.25) 0%, transparent 35%, var(--nc-bg));
 }
 
 .nc-masthead-body {
@@ -1653,7 +1658,7 @@ body.nc-personal .damus-mention-chip:hover {
   object-fit: cover;
   display: block;
   background: var(--nc-panel-2);
-  box-shadow: 0 0 0 1px var(--nc-line), 0 0 60px -6px var(--nc-laser-glow);
+  box-shadow: 0 0 0 1px var(--nc-line);
 }
 
 .nc-masthead-name {
@@ -1808,7 +1813,7 @@ body.nc-personal .damus-mention-chip:hover {
   flex-direction: column;
   gap: 14px;
   padding-left: 26px;
-  border-left: 1px solid var(--nc-line);
+  border-left: 1px solid var(--nc-rule);
 }
 
 .nc-day-posts::before {
@@ -1983,7 +1988,7 @@ body.nc-personal .damus-feed-time:hover {
 body.nc-personal .damus-note-avatar {
   border-radius: 50%;
   border-color: var(--nc-line);
-  box-shadow: 0 0 40px -8px var(--nc-laser-glow);
+  box-shadow: none;
 }
 
 body.nc-personal .damus-note-author {
@@ -2036,7 +2041,7 @@ body.nc-personal .damus-note-time {
   max-width: calc(var(--nc-wide) + 32px);
   margin: 120px auto 0;
   padding: 40px 16px 56px;
-  border-top: 1px solid var(--nc-line);
+  border-top: 1px solid var(--nc-rule);
   display: flex;
   flex-wrap: wrap;
   align-items: center;

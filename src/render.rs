@@ -330,6 +330,10 @@ fn query_note_by_address<'a>(
     }
 }
 
+/// How long [`RenderData::complete`] keeps waiting for nostrdb to store
+/// what the relays sent, once they've all answered.
+const INGEST_GRACE: Duration = Duration::from_millis(250);
+
 /// Most of a requested nevent/nprofile/naddr's relay hints a fetch uses.
 const MAX_NIP19_HINT_RELAYS: usize = 4;
 
@@ -587,6 +591,8 @@ impl RenderData {
 
         let wait_for = Duration::from_secs(1);
         let mut consecutive_timeouts = 0;
+        let mut fetch_handle = fetch_handle;
+        let mut fetched = None;
 
         loop {
             if !self.needs_note() && !self.needs_profile() {
@@ -598,19 +604,35 @@ impl RenderData {
                 break;
             }
 
-            let note_keys = match timeout(wait_for, stream.next()).await {
-                Ok(Some(note_keys)) => {
-                    consecutive_timeouts = 0;
-                    note_keys
-                }
-                Ok(None) => {
-                    // end of stream
-                    break;
-                }
-                Err(_) => {
-                    consecutive_timeouts += 1;
+            // Once every relay has answered nothing more is coming, so only
+            // give nostrdb a moment to store what they sent. Waiting out the
+            // full timeouts held every request for a missing note for
+            // seconds.
+            let wait = if fetched.is_some() {
+                INGEST_GRACE
+            } else {
+                wait_for
+            };
+            let note_keys = tokio::select! {
+                result = &mut fetch_handle, if fetched.is_none() => {
+                    fetched = Some(result);
                     continue;
                 }
+                next = timeout(wait, stream.next()) => match next {
+                    Ok(Some(note_keys)) => {
+                        consecutive_timeouts = 0;
+                        note_keys
+                    }
+                    Ok(None) => {
+                        // end of stream
+                        break;
+                    }
+                    Err(_) if fetched.is_some() => break,
+                    Err(_) => {
+                        consecutive_timeouts += 1;
+                        continue;
+                    }
+                },
             };
 
             let note_keys_len = note_keys.len();
@@ -632,8 +654,13 @@ impl RenderData {
             }
         }
 
+        let fetched = match fetched {
+            Some(fetched) => fetched,
+            None => fetch_handle.await,
+        };
+
         // Capture source relay URLs from the fetch task
-        match fetch_handle.await {
+        match fetched {
             Ok(Ok(source_relays)) => {
                 // Store source relays in the render data for bech32 link generation
                 if let RenderData::Note(ref mut note_data) = self {

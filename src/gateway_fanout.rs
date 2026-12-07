@@ -219,15 +219,20 @@ fn build_world(net: &Net) -> World {
 struct Cost {
     reqs: usize,
     relays: usize,
+    /// The slowest response among the step's requests.
+    slowest: Duration,
 }
 
 async fn measure(app: &Notecrumbs, net: &Net, paths: &[String]) -> Cost {
     let before = net.snapshot();
     let total = net.reqs();
+    let mut slowest = Duration::ZERO;
     for path in paths {
+        let started = std::time::Instant::now();
         let _ = tokio::time::timeout(Duration::from_secs(30), serve_path(app, path))
             .await
             .expect("request finished");
+        slowest = slowest.max(started.elapsed());
     }
     net.settle().await;
     if std::env::var("FANOUT_DUMP").is_ok() {
@@ -240,6 +245,7 @@ async fn measure(app: &Notecrumbs, net: &Net, paths: &[String]) -> Cost {
     Cost {
         reqs: net.reqs() - total,
         relays: net.relays_hit(&before),
+        slowest,
     }
 }
 
@@ -340,6 +346,18 @@ async fn gateway_request_fanout() {
     // A miss is fetched once, then remembered: a dead link crawled over and
     // over, or a profile with nothing posted, doesn't go back to the relays.
     assert_eq!(r.miss_first.reqs, DEFAULTS);
+    // ...and answered as soon as the relays have, not after waiting out
+    // every timeout.
+    assert!(
+        r.miss_first.slowest < Duration::from_secs(2),
+        "{:?}",
+        r.miss_first
+    );
+    assert!(
+        r.note_cold.slowest < Duration::from_secs(2),
+        "{:?}",
+        r.note_cold
+    );
     assert_eq!(r.miss_repeat_2.reqs, 0);
     assert!(r.empty_profile_first.reqs > 0);
     assert_eq!(r.empty_profile_repeat_2.reqs, 0);

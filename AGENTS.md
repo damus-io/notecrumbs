@@ -13,6 +13,7 @@
   - `permalink.rs`: `/{prefix?}/yyyy/mm/dd/slug` build/parse/resolve.
   - `index_page.rs`, `feed.rs`, `sitemap.rs`: index pages, Atom + JSON feeds (`feed.json` items carry `_nostr` blocks from `html::write_note_blocks`), sitemap.
 - `relay_pool.rs` (nostr-sdk) is only used for gateway request-time fetching; nostrdb is the only database.
+- Gateway request-time fan-out is measured by `gateway_fanout.rs`: it drives `serve_path` over local fake relays (`relay_req::fake_relay`, which can `serve` events) and asserts the REQs, relays and latency each page hit costs. Extend it when touching request-time fetching. Profiles fetch from the defaults plus their own NIP-65 write relays, misses are remembered for `MISS_TTL`, and the pool drops idle hinted relays past `MAX_EXTRA_RELAYS`.
 - `serve_path(app, target)` in `main.rs` is the whole router minus hyper; tests drive it directly on a temp Ndb (`test_app_with_users`), and `personal_mode_end_to_end` covers every personal-mode route.
 
 ## Environment & Tooling

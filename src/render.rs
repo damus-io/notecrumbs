@@ -647,16 +647,22 @@ impl RenderData {
     }
 }
 
-/// Collect all unknown IDs from a note - author, mentions, quotes, reply chain.
+/// Collect all unknown IDs a note's page shows: its author, mentions,
+/// quotes and reply chain, plus `reply_authors` (from
+/// [`fetch_note_stats`]) whose profiles nostrdb lacks, for one fetch.
 pub fn collect_note_unknowns(
     ndb: &Ndb,
     note_rd: &NoteRenderData,
+    reply_authors: &[[u8; 32]],
 ) -> Option<crate::unknowns::UnknownIds> {
     let txn = Transaction::new(ndb).ok()?;
     let note = note_rd.lookup(&txn, ndb).ok()?;
 
     let mut unknowns = crate::unknowns::UnknownIds::new();
     unknowns.collect_note_context(ndb, &txn, &note);
+    for author in reply_authors {
+        unknowns.add_profile_if_missing(ndb, &txn, author);
+    }
 
     debug!("collected {} total unknowns from note", unknowns.ids_len());
 
@@ -667,19 +673,27 @@ pub fn collect_note_unknowns(
     }
 }
 
-/// Fetch unknown IDs (quoted events, profiles) from relays using relay hints.
+/// Most relay hints one [`fetch_unknowns`] adds to the default relays.
+const MAX_UNKNOWNS_HINT_RELAYS: usize = 3;
+
+/// Fetch unknown IDs (quoted events, profiles) from the default relays plus
+/// up to [`MAX_UNKNOWNS_HINT_RELAYS`] of their relay hints. Hints add to
+/// the defaults rather than replace them: one quote's hint says nothing
+/// about where the author's or a reply author's profile lives.
 pub async fn fetch_unknowns(
     relay_pool: &Arc<RelayPool>,
     ndb: &Ndb,
     unknowns: crate::unknowns::UnknownIds,
 ) -> Result<()> {
-    // Collect relay hints before consuming unknowns
-    let relay_hints = unknowns.relay_hints();
-    let relay_targets: Vec<RelayUrl> = if relay_hints.is_empty() {
-        relay_pool.default_relays().to_vec()
-    } else {
-        relay_hints.into_iter().collect()
-    };
+    let defaults = relay_pool.default_relays();
+    let mut hints: Vec<RelayUrl> = unknowns
+        .relay_hints()
+        .into_iter()
+        .filter(|hint| !defaults.contains(hint))
+        .collect();
+    hints.sort_by(|a, b| a.as_str().cmp(b.as_str()));
+    hints.truncate(MAX_UNKNOWNS_HINT_RELAYS);
+    let relay_targets: Vec<RelayUrl> = defaults.iter().cloned().chain(hints).collect();
     fetch_unknowns_from(relay_pool, ndb, unknowns, relay_targets).await
 }
 
@@ -730,56 +744,29 @@ pub async fn fetch_unknowns_from(
     Ok(())
 }
 
-/// Fetch kind:7 reactions for a note from relays and ingest into ndb.
-/// Collect unknown profiles from reply notes (already ingested into ndb).
-/// Call this after fetch_note_stats so reply authors can be resolved.
-pub fn collect_reply_unknowns(
-    ndb: &Ndb,
-    note_rd: &NoteRenderData,
-) -> Option<crate::unknowns::UnknownIds> {
-    let txn = Transaction::new(ndb).ok()?;
-    let note = note_rd.lookup(&txn, ndb).ok()?;
-
-    let filter = nostrdb::Filter::new()
-        .kinds([1])
-        .event(note.id())
-        .limit(DIRECT_REPLY_LIMIT as u64)
-        .build();
-    let results = ndb.query(&txn, &[filter], DIRECT_REPLY_LIMIT).ok()?;
-
-    let mut unknowns = crate::unknowns::UnknownIds::new();
-
-    for result in &results {
-        unknowns.add_profile_if_missing(ndb, &txn, result.note.pubkey());
-    }
-
-    if unknowns.is_empty() {
-        None
-    } else {
-        Some(unknowns)
-    }
-}
-
-/// Fetch note stats (reactions, replies, reposts) from relays and ingest into ndb.
+/// Fetch note stats (reactions, replies, reposts) from relays and ingest
+/// into ndb. Returns the authors of up to [`DIRECT_REPLY_LIMIT`] replies it
+/// saw, read off the wire: nostrdb may not have stored them yet when the
+/// caller looks for their profiles.
 pub async fn fetch_note_stats(
     relay_pool: &Arc<RelayPool>,
     ndb: &Ndb,
     note_rd: &NoteRenderData,
     source_relays: &[RelayUrl],
-) -> Result<()> {
+) -> Result<Vec<[u8; 32]>> {
     use nostr_sdk::JsonUtil;
 
-    // Build filters for reactions (kind:7), replies (kind:1), and reposts (kind:6)
-    // nostrdb::Filter is not Send, so convert before await
-    let filters: Vec<nostr::Filter> = {
+    // Replies (kind:1), reposts (kind:6) and reactions (kind:7), in one
+    // REQ. nostrdb::Filter is not Send, so convert before await
+    let filter: nostr::Filter = {
         let txn = Transaction::new(ndb)?;
         let note = note_rd.lookup(&txn, ndb)?;
-        let id = note.id();
-        vec![
-            convert_filter(&nostrdb::Filter::new().kinds([7]).event(id).build()),
-            convert_filter(&nostrdb::Filter::new().kinds([1]).event(id).build()),
-            convert_filter(&nostrdb::Filter::new().kinds([6]).event(id).build()),
-        ]
+        convert_filter(
+            &nostrdb::Filter::new()
+                .kinds([1, 6, 7])
+                .event(note.id())
+                .build(),
+        )
     };
 
     let relay_targets: Vec<RelayUrl> = if source_relays.is_empty() {
@@ -792,23 +779,29 @@ pub async fn fetch_note_stats(
 
     debug!("fetching note stats from {:?}", relay_targets);
 
-    for filter in filters {
-        let mut stream = relay_pool
-            .stream_events(filter, &relay_targets, Duration::from_millis(1500))
-            .await?;
+    let mut stream = relay_pool
+        .stream_events(filter, &relay_targets, Duration::from_millis(1500))
+        .await?;
 
-        while let Some(relay_event) = stream.next().await {
-            let ingest_meta = relay_event
-                .relay_url()
-                .map(|url| IngestMetadata::new().relay(url.as_str()))
-                .unwrap_or_else(IngestMetadata::new);
-            if let Err(err) = ndb.process_event_with(&relay_event.event.as_json(), ingest_meta) {
-                warn!("error processing event: {err}");
-            }
+    let mut reply_authors: Vec<[u8; 32]> = Vec::new();
+    while let Some(relay_event) = stream.next().await {
+        let ingest_meta = relay_event
+            .relay_url()
+            .map(|url| IngestMetadata::new().relay(url.as_str()))
+            .unwrap_or_else(IngestMetadata::new);
+        if let Err(err) = ndb.process_event_with(&relay_event.event.as_json(), ingest_meta) {
+            warn!("error processing event: {err}");
+        }
+        let author = relay_event.event.pubkey.to_bytes();
+        if relay_event.event.kind == Kind::TextNote
+            && reply_authors.len() < DIRECT_REPLY_LIMIT as usize
+            && !reply_authors.contains(&author)
+        {
+            reply_authors.push(author);
         }
     }
 
-    Ok(())
+    Ok(reply_authors)
 }
 
 /// Most of a profile's own NIP-65 write relays a profile fetch adds to the

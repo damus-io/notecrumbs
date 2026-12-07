@@ -490,31 +490,21 @@ async fn ensure_profile_feed(
     Ok(())
 }
 
-/// Background task: fetch all secondary data for a note (unknowns, stats, reply profiles).
+/// Background task: fetch all secondary data for a note: its stats
+/// (reactions, replies, reposts), then everything its page shows that
+/// nostrdb lacks (author, mentions, quotes, reply chain, reply authors) in
+/// one pass.
 async fn fetch_note_secondary_data(
     relay_pool: &Arc<RelayPool>,
     ndb: &Ndb,
     note_rd: &render::NoteRenderData,
     source_relays: &[nostr::RelayUrl],
 ) -> crate::error::Result<()> {
-    // Fetch unknowns (author, mentions, quotes, reply chain)
-    if let Some(unknowns) = render::collect_note_unknowns(ndb, note_rd) {
+    let reply_authors = render::fetch_note_stats(relay_pool, ndb, note_rd, source_relays).await?;
+
+    if let Some(unknowns) = render::collect_note_unknowns(ndb, note_rd, &reply_authors) {
         tracing::debug!("fetching {} unknowns", unknowns.ids_len());
         render::fetch_unknowns(relay_pool, ndb, unknowns).await?;
-    }
-
-    // Fetch note stats (reactions, replies, reposts)
-    render::fetch_note_stats(relay_pool, ndb, note_rd, source_relays).await?;
-
-    // Fetch profiles for reply authors (now that replies are ingested)
-    if let Some(reply_unknowns) = render::collect_reply_unknowns(ndb, note_rd) {
-        tracing::debug!(
-            "fetching {} reply author profiles",
-            reply_unknowns.ids_len()
-        );
-        if let Err(err) = render::fetch_unknowns(relay_pool, ndb, reply_unknowns).await {
-            tracing::warn!("failed to fetch reply author profiles: {err}");
-        }
     }
 
     Ok(())

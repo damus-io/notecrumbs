@@ -133,6 +133,7 @@ struct World {
     author: Keys,
     note: Event,
     other_author: Keys,
+    replier: Keys,
 }
 
 fn build_world(net: &Net) -> World {
@@ -209,6 +210,7 @@ fn build_world(net: &Net) -> World {
         author,
         note,
         other_author: other,
+        replier,
     }
 }
 
@@ -252,6 +254,8 @@ struct Report {
     profile_cold: Cost,
     profile_other: Cost,
     pool_relays: usize,
+    /// Whether the cold note's fetch brought in its reply author's profile.
+    reply_author_fetched: bool,
 }
 
 async fn run(prefix: &str) -> Report {
@@ -263,6 +267,12 @@ async fn run(prefix: &str) -> Report {
         .to_bech32()
         .unwrap();
     let note_cold = measure(&app, &net, &[format!("/{nevent}")]).await;
+    let reply_author_fetched = {
+        let txn = nostrdb::Transaction::new(&app.ndb).unwrap();
+        app.ndb
+            .get_profile_by_pubkey(&txn, &world.replier.public_key().to_bytes())
+            .is_ok()
+    };
     let note_png_after_html = measure(&app, &net, &[format!("/{nevent}.png")]).await;
     let repeat: Vec<String> = (0..10).map(|_| format!("/{nevent}")).collect();
     let note_repeat_10 = measure(&app, &net, &repeat).await;
@@ -296,6 +306,7 @@ async fn run(prefix: &str) -> Report {
         profile_cold,
         profile_other,
         pool_relays,
+        reply_author_fetched,
     }
 }
 
@@ -321,6 +332,11 @@ async fn gateway_request_fanout() {
     // refresh is due.
     assert_eq!(r.note_png_after_html.reqs, 0);
     assert_eq!(r.note_repeat_10.reqs, 0);
+    // A cold note: the note from each default relay, its stats in one REQ
+    // to the relay it came from, then one pass for every unknown its page
+    // shows (ids, then profiles), reply authors included.
+    assert_eq!(r.note_cold.reqs, DEFAULTS + 1 + 2 * DEFAULTS);
+    assert!(r.reply_author_fetched);
     // A miss is fetched once, then remembered: a dead link crawled over and
     // over, or a profile with nothing posted, doesn't go back to the relays.
     assert_eq!(r.miss_first.reqs, DEFAULTS);

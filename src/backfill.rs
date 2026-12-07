@@ -423,7 +423,7 @@ async fn fetch_chunks(
 }
 
 /// Up to [`MAX_HINT_RELAYS`] of the relay hints `unknowns` carries that
-/// aren't `configured`, in a stable order. Unlike
+/// aren't `configured`, in a stable order. As in
 /// [`crate::render::fetch_unknowns`], hints add to the configured relays
 /// rather than replace them: a batch mixes many notes, and one note's hint
 /// says nothing about where the rest live.

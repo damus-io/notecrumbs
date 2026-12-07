@@ -1,11 +1,50 @@
 use crate::Error;
 use nostr::prelude::RelayUrl;
 use nostr_sdk::prelude::{BoxedStream, Client, Filter, Keys, RelayEvent};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use tokio::time::Duration;
+use tokio::time::{Duration, Instant};
 use tracing::{debug, info, warn};
+
+/// Most relays besides the defaults the pool keeps connected. Requests add
+/// relays from their hints (an nevent's relays, a profile's write relays,
+/// a quote's hint); past this many, the least recently used are dropped,
+/// so a long-running gateway doesn't hold a websocket to every relay any
+/// link ever named.
+const MAX_EXTRA_RELAYS: usize = 32;
+
+/// How long a relay must go unused before it can be dropped for
+/// [`MAX_EXTRA_RELAYS`], so one request's fetch (seconds at most) never
+/// loses its relay to another's eviction.
+const MIN_IDLE_BEFORE_EVICTION: Duration = Duration::from_secs(60);
+
+/// The non-default relays to drop from `last_used` so at most `max_extra`
+/// remain, least recently used first, skipping any used within `min_idle`
+/// of `now` (the pool then runs over the cap until they go idle).
+fn pick_evictions(
+    last_used: &HashMap<RelayUrl, Instant>,
+    defaults: &[RelayUrl],
+    max_extra: usize,
+    min_idle: Duration,
+    now: Instant,
+) -> Vec<RelayUrl> {
+    let mut extras: Vec<&RelayUrl> = last_used
+        .keys()
+        .filter(|url| !defaults.contains(url))
+        .collect();
+    let excess = extras.len().saturating_sub(max_extra);
+    if excess == 0 {
+        return Vec::new();
+    }
+    extras.sort_by_key(|url| last_used[*url]);
+    extras
+        .into_iter()
+        .filter(|url| now.duration_since(last_used[*url]) >= min_idle)
+        .take(excess)
+        .cloned()
+        .collect()
+}
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RelayStats {
@@ -13,6 +52,8 @@ pub struct RelayStats {
     pub relays_added: u64,
     pub connect_successes: u64,
     pub connect_failures: u64,
+    /// Relays dropped for [`MAX_EXTRA_RELAYS`].
+    pub relays_evicted: u64,
     /// One-shot `stream_events` queries issued. Personal mode serves only
     /// what sync has stored, so a request must never move this.
     pub stream_calls: u64,
@@ -24,7 +65,8 @@ pub struct RelayStats {
 #[derive(Clone)]
 pub struct RelayPool {
     client: Client,
-    known_relays: Arc<Mutex<HashSet<String>>>,
+    /// Every relay in the pool, with when a request last asked for it.
+    known_relays: Arc<Mutex<HashMap<RelayUrl, Instant>>>,
     default_relays: Arc<[RelayUrl]>,
     stats: Arc<Mutex<RelayStats>>,
 }
@@ -46,7 +88,7 @@ impl RelayPool {
         let default_relays = Arc::<[RelayUrl]>::from(parsed_defaults);
         let pool = Self {
             client,
-            known_relays: Arc::new(Mutex::new(HashSet::new())),
+            known_relays: Arc::new(Mutex::new(HashMap::new())),
             default_relays: default_relays.clone(),
             stats: Arc::new(Mutex::new(RelayStats::default())),
         };
@@ -69,20 +111,42 @@ impl RelayPool {
         let mut new_relays = Vec::new();
         let mut had_new = false;
         let mut relays_added = 0u64;
-        {
+        let evicted = {
+            let now = Instant::now();
             let mut guard = self.known_relays.lock().await;
             for relay in relays {
-                let key = relay.to_string();
-                if guard.insert(key) {
+                if guard.insert(relay.clone(), now).is_none() {
                     new_relays.push(relay);
                     had_new = true;
                     relays_added += 1;
                 }
             }
-        }
+            let evicted = pick_evictions(
+                &guard,
+                self.default_relays(),
+                MAX_EXTRA_RELAYS,
+                MIN_IDLE_BEFORE_EVICTION,
+                now,
+            );
+            for relay in &evicted {
+                guard.remove(relay);
+            }
+            evicted
+        };
 
         if relays_added > 0 {
             metrics::counter!("relay_pool_relays_added_total", relays_added);
+        }
+
+        if !evicted.is_empty() {
+            metrics::counter!("relay_pool_relays_evicted_total", evicted.len() as u64);
+            self.stats.lock().await.relays_evicted += evicted.len() as u64;
+        }
+        for relay in evicted {
+            debug!("dropping idle relay {relay}");
+            if let Err(err) = self.client.force_remove_relay(relay.clone()).await {
+                warn!("failed to remove relay {relay}: {err}");
+            }
         }
 
         let mut connect_success = 0u64;
@@ -180,5 +244,49 @@ impl RelayPool {
             guard.len()
         };
         (stats, tracked)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn url(n: usize) -> RelayUrl {
+        RelayUrl::parse(&format!("wss://r{n}.example.com")).unwrap()
+    }
+
+    #[test]
+    fn evicts_least_recently_used_extras_past_the_cap() {
+        let now = Instant::now();
+        let idle = Duration::from_secs(60);
+        let defaults = [url(0)];
+        let mut last_used = HashMap::new();
+        // The default is the oldest, but never goes.
+        last_used.insert(url(0), now - Duration::from_secs(1000));
+        for n in 1..=4 {
+            last_used.insert(url(n), now - Duration::from_secs(100 * (5 - n as u64)));
+        }
+        let evicted = pick_evictions(&last_used, &defaults, 2, idle, now);
+        assert_eq!(evicted, vec![url(1), url(2)]);
+    }
+
+    #[test]
+    fn keeps_recently_used_extras_even_over_the_cap() {
+        let now = Instant::now();
+        let idle = Duration::from_secs(60);
+        let mut last_used = HashMap::new();
+        last_used.insert(url(1), now - Duration::from_secs(120));
+        last_used.insert(url(2), now - Duration::from_secs(5));
+        last_used.insert(url(3), now);
+        let evicted = pick_evictions(&last_used, &[], 1, idle, now);
+        assert_eq!(evicted, vec![url(1)]);
+    }
+
+    #[test]
+    fn nothing_to_evict_under_the_cap() {
+        let now = Instant::now();
+        let mut last_used = HashMap::new();
+        last_used.insert(url(1), now - Duration::from_secs(1000));
+        assert!(pick_evictions(&last_used, &[], 1, Duration::ZERO, now).is_empty());
     }
 }

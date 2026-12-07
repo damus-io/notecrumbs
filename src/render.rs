@@ -330,6 +330,9 @@ fn query_note_by_address<'a>(
     }
 }
 
+/// Most of a requested nevent/nprofile/naddr's relay hints a fetch uses.
+const MAX_NIP19_HINT_RELAYS: usize = 4;
+
 /// Fetches notes from relays and returns the source relay URLs.
 /// The source relays are used to generate bech32 links with relay hints.
 /// Prioritizes default relays in the returned list for better reliability.
@@ -341,7 +344,9 @@ pub async fn find_note(
 ) -> Result<Vec<RelayUrl>> {
     use nostr_sdk::JsonUtil;
 
+    // A link can carry any number of relay hints; a few are plenty.
     let mut relay_targets = nip19::nip19_relays(nip19);
+    relay_targets.truncate(MAX_NIP19_HINT_RELAYS);
     if relay_targets.is_empty() {
         relay_targets = relay_pool.default_relays().to_vec();
     }

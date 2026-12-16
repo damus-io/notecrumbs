@@ -850,17 +850,11 @@ mod tests {
             ndb.process_event(&note.json().expect("note json"))
                 .expect("ingest");
         }
-        let mut seen = 0;
-        while seen < notes.len() {
-            let keys = tokio::time::timeout(
-                std::time::Duration::from_secs(5),
-                ndb.wait_for_notes(sub, notes.len() as u32),
-            )
+        // Not a loop over `Ndb::wait_for_notes`: it unsubscribes after one
+        // batch, so a second wait never sees the rest.
+        ndb.wait_for_all_notes_within(sub, notes.len() as u32, std::time::Duration::from_secs(5))
             .await
-            .expect("notes ingested before timeout")
-            .expect("wait_for_notes");
-            seen += keys.len();
-        }
+            .expect("notes ingested before timeout");
     }
 
     fn owner_pubkey(note: &Note) -> [u8; 32] {

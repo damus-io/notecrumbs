@@ -285,11 +285,7 @@ mod tests {
                 _ => build(1, &format!("n{i}"), T + i, &[]),
             })
             .collect();
-        // One at a time: `ingest` times out waiting on a large mixed batch.
-        let mut pk = [0u8; 32];
-        for event in events.chunks(1) {
-            pk = ingest(&ndb, event).await;
-        }
+        let pk = ingest(&ndb, &events).await;
 
         let txn = Transaction::new(&ndb).unwrap();
         let expected: Vec<String> = (0..(BATCH_SIZE as u64 + 30))

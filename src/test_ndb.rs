@@ -47,15 +47,9 @@ pub async fn ingest(ndb: &Ndb, notes: &[Note<'static>]) {
         ndb.process_event(&note.json().expect("note json"))
             .expect("ingest");
     }
-    let mut seen = 0;
-    while seen < notes.len() {
-        let keys = tokio::time::timeout(
-            Duration::from_secs(5),
-            ndb.wait_for_notes(sub, notes.len() as u32),
-        )
+    // Not a loop over `Ndb::wait_for_notes`: it unsubscribes after one batch,
+    // so a second wait never sees the rest.
+    ndb.wait_for_all_notes_within(sub, notes.len() as u32, Duration::from_secs(5))
         .await
-        .expect("ingest timed out")
-        .expect("wait_for_notes");
-        seen += keys.len();
-    }
+        .expect("ingest timed out");
 }

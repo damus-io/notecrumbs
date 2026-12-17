@@ -1114,11 +1114,11 @@ fn push_job_user_mention(
         let profile = record.record().profile().unwrap();
         push_job_text(
             job,
-            &format!("@{}", &abbrev_str(profile.name().unwrap_or("nostrich"))),
+            &format!("@{}", abbrev_str(profile.name().unwrap_or("nostrich"))),
             PURPLE,
         );
     } else {
-        push_job_text(job, &format!("@{}", &abbrev_str(block.as_str())), PURPLE);
+        push_job_text(job, &format!("@{}", abbrev_str(block.as_str())), PURPLE);
     }
 }
 
@@ -1154,13 +1154,13 @@ fn wrapped_body_blocks(
                 match block.as_mention().unwrap() {
                     Mention::Event(_ev) => push_job_text(
                         &mut job,
-                        &format!("@{}", &abbrev_str(block.as_str())),
+                        &format!("@{}", abbrev_str(block.as_str())),
                         PURPLE,
                     ),
                     Mention::Note(_ev) => {
                         push_job_text(
                             &mut job,
-                            &format!("@{}", &abbrev_str(block.as_str())),
+                            &format!("@{}", abbrev_str(block.as_str())),
                             PURPLE,
                         );
                     }

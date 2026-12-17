@@ -1367,7 +1367,7 @@ fn build_note_stats_html(ndb: &Ndb, txn: &Transaction, note: &Note, is_root: boo
 
     // Reactions
     if total_reactions > 0 {
-        emojis.sort_by(|a, b| b.1.cmp(&a.1));
+        emojis.sort_by_key(|emoji| std::cmp::Reverse(emoji.1));
         let custom_total: u32 = emojis.iter().map(|(_, c)| c).sum();
         let likes = total_reactions.saturating_sub(custom_total);
 

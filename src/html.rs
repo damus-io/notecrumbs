@@ -611,7 +611,10 @@ pub fn render_note_content(
 }
 
 /// Represents a quoted event reference from a q tag (NIP-18) or inline mention.
-#[derive(Clone, PartialEq)]
+///
+/// Not `PartialEq`: the same target is written with a different `bech32` and
+/// `relays` in each form, so compare with [`QuoteRef::same_target`].
+#[derive(Clone)]
 pub enum QuoteRef {
     Event {
         id: [u8; 32],
@@ -623,6 +626,24 @@ pub enum QuoteRef {
         bech32: Option<String>,
         relays: Vec<RelayUrl>,
     },
+}
+
+impl QuoteRef {
+    /// Whether both point at the same event or article, however each was
+    /// written.
+    fn same_target(&self, other: &QuoteRef) -> bool {
+        match (self, other) {
+            (QuoteRef::Event { id: a, .. }, QuoteRef::Event { id: b, .. }) => a == b,
+            (QuoteRef::Article { addr: a, .. }, QuoteRef::Article { addr: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+
+    fn relays_mut(&mut self) -> &mut Vec<RelayUrl> {
+        match self {
+            QuoteRef::Event { relays, .. } | QuoteRef::Article { relays, .. } => relays,
+        }
+    }
 }
 
 /// Extracts quote references from inline nevent/note mentions in content.
@@ -813,17 +834,30 @@ fn extract_quote_refs_from_tags(note: &Note) -> Vec<QuoteRef> {
     quotes
 }
 
-/// Collects all quote refs from a note (q tags + inline mentions).
+/// Collects a note's quote refs: its `q` tags, then its inline mentions.
+///
+/// NIP-18 has every inline mention of an event repeated as a `q` tag, so a
+/// quote usually arrives in both forms. Each target is returned once, in the
+/// form it was first written, with the relay hints of all its forms.
 pub fn collect_all_quote_refs(ndb: &Ndb, txn: &Transaction, note: &Note) -> Vec<QuoteRef> {
-    let mut refs = extract_quote_refs_from_tags(note);
+    let inline = note
+        .key()
+        .and_then(|k| ndb.get_blocks_by_key(txn, k).ok())
+        .map(|blocks| extract_quote_refs_from_content(note, &blocks))
+        .unwrap_or_default();
 
-    if let Some(blocks) = note.key().and_then(|k| ndb.get_blocks_by_key(txn, k).ok()) {
-        let inline = extract_quote_refs_from_content(note, &blocks);
-        // Deduplicate - only add inline refs not already in q tags
-        for r in inline {
-            if !refs.contains(&r) {
-                refs.push(r);
+    let mut refs: Vec<QuoteRef> = Vec::new();
+    for mut quote_ref in extract_quote_refs_from_tags(note).into_iter().chain(inline) {
+        match refs.iter_mut().find(|seen| seen.same_target(&quote_ref)) {
+            Some(seen) => {
+                let relays = seen.relays_mut();
+                for relay in quote_ref.relays_mut().drain(..) {
+                    if !relays.contains(&relay) {
+                        relays.push(relay);
+                    }
+                }
             }
+            None => refs.push(quote_ref),
         }
     }
 
@@ -1487,25 +1521,7 @@ fn build_note_content_html(
         .relays(relays.iter().cloned());
     let note_id = nevent.to_bech32().unwrap();
 
-    // Extract quote refs from q tags and inline mentions
-    let mut quote_refs = extract_quote_refs_from_tags(note);
-    if let Some(ref blocks) = blocks {
-        for content_ref in extract_quote_refs_from_content(note, blocks) {
-            // Deduplicate by event_id or article_addr
-            let is_dup = quote_refs
-                .iter()
-                .any(|existing| match (existing, &content_ref) {
-                    (QuoteRef::Event { id: a, .. }, QuoteRef::Event { id: b, .. }) => a == b,
-                    (QuoteRef::Article { addr: a, .. }, QuoteRef::Article { addr: b, .. }) => {
-                        a == b
-                    }
-                    _ => false,
-                });
-            if !is_dup {
-                quote_refs.push(content_ref);
-            }
-        }
-    }
+    let quote_refs = collect_all_quote_refs(&app.ndb, txn, note);
     let quotes_html = build_embedded_quotes_html(&app.ndb, txn, &quote_refs);
     let parent_info = get_parent_note_info(&app.ndb, txn, note, base_url);
     let is_root = parent_info.is_none();
@@ -3845,6 +3861,37 @@ mod tests {
                 r#"thanks <a class="damus-mention-chip" href="/{alice_npub}"><img src="https://example.com/alice.jpg" alt="" width="20" height="20" /><span>alice</span></a>!"#
             )
         );
+    }
+
+    /// A quote written as both a `q` tag and an inline mention is one ref,
+    /// which keeps the relay hints of both for fetching it.
+    #[tokio::test]
+    async fn quote_refs_merge_the_q_tag_and_the_inline_mention() {
+        let ndb = temp_ndb("quote-refs-merge");
+        let quoted_id = [9u8; 32];
+        let mention_relay = RelayUrl::parse("wss://a.example.com").unwrap();
+        let tag_relay = RelayUrl::parse("wss://b.example.com").unwrap();
+        let nevent = Nip19Event::new(EventId::from_byte_array(quoted_id))
+            .relays([mention_relay.clone()])
+            .to_bech32()
+            .unwrap();
+        let post = build_note(
+            &[6u8; 32],
+            1,
+            &format!("look\n\nnostr:{nevent}"),
+            1_700_000_000,
+            &[&["q", &hex::encode(quoted_id), "wss://b.example.com"]],
+        );
+        ingest(&ndb, &[post.clone()]).await;
+
+        let txn = Transaction::new(&ndb).unwrap();
+        let stored = ndb.get_note_by_id(&txn, post.id()).unwrap();
+        let refs = collect_all_quote_refs(&ndb, &txn, &stored);
+        let [QuoteRef::Event { id, relays, .. }] = refs.as_slice() else {
+            panic!("expected one event ref, got {}", refs.len());
+        };
+        assert_eq!(*id, quoted_id);
+        assert_eq!(*relays, [tag_relay, mention_relay]);
     }
 
     /// A NIP-05 links home only when its domain is a plain hostname.

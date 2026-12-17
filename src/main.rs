@@ -2441,6 +2441,37 @@ mod tests {
         assert_eq!(stream_calls(&app).await, 0);
     }
 
+    /// NIP-18 writes a quote twice, as a `q` tag and as an inline `nostr:`
+    /// mention. The index and the note's own page embed it once.
+    #[tokio::test]
+    async fn quote_in_q_tag_and_content_is_embedded_once() {
+        let (app, owner) = personal_app_with_owner("personal-quote-once").await;
+        let quoted = sign_note(&Keys::generate(), "the quoted post", NOON_JAN_1_2024 - 60);
+        ingest(&app, &quoted).await;
+        // Each form hints its own relay, as clients write them.
+        let nevent = Nip19Event::new(quoted.id)
+            .relays([nostr::RelayUrl::parse("wss://a.example.com").unwrap()])
+            .to_bech32()
+            .unwrap();
+        let quoter = EventBuilder::text_note(format!("look\n\nnostr:{nevent}"))
+            .tag(Tag::parse(["q", &quoted.id.to_hex(), "wss://b.example.com/"]).unwrap())
+            .custom_created_at(Timestamp::from(NOON_JAN_1_2024))
+            .sign_with_keys(&owner)
+            .expect("sign quote");
+        ingest(&app, &quoter).await;
+
+        let permalink = permalink::encode_path(&stored_permalink(&app, &quoter, None));
+        for path in ["/", permalink.as_str()] {
+            let resp = serve_path(&app, path).await.expect("response");
+            assert_eq!(resp.status(), StatusCode::OK, "{path}");
+            let embeds = body_string(resp)
+                .await
+                .matches(r#"<div class="damus-embedded-quote-header">"#)
+                .count();
+            assert_eq!(embeds, 1, "{path}");
+        }
+    }
+
     /// Personal mode never fetches, so a mention of something nostrdb lacks
     /// has no `href`.
     #[tokio::test]

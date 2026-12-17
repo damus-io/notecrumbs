@@ -122,7 +122,8 @@ first minute or so.
 - **Articles** (kind 30023) are dated by `published_at`, falling back to
   `created_at`. The slug is the slugified `d` tag, so it survives edits.
 - A permalink with the right id but stale words or date **301s** to the
-  current one.
+  current one. When several of an author's notes share those 6 hex chars
+  (proof-of-work ids all start with zeros), the words pick the note.
 - **bech32 URLs** (`/nevent1…`, `/note1…`, `/naddr1…`) still work. In
   personal mode they 301 to the permalink for the owner's notes. In gateway
   mode they render in place, with `<link rel="canonical">` pointing at the

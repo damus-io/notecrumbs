@@ -15,8 +15,9 @@
 //!
 //! Building and parsing are pure. [`resolve`] maps a parsed [`Permalink`]
 //! back to a note with bounded nostrdb queries: the author's notes on that
-//! UTC day ([`utc_day_bounds`]) matched by id prefix ([`split_short_id`]), or
-//! the author's articles matched by slug.
+//! UTC day ([`utc_day_bounds`]) matched by id prefix and, when several share
+//! it, by slug words ([`split_short_id`]), or the author's articles matched
+//! by slug.
 //!
 //! **Encoding.** Slugs keep Unicode letters and digits, so paths built here
 //! may contain non-ASCII characters. They are returned *unencoded*:
@@ -362,11 +363,12 @@ pub enum Resolved {
 ///
 /// A slug ending in a short id is tried as a kind-1 note first: the author's
 /// notes on that UTC day, then on the days either side (a timezone mistake
-/// gets a redirect). Anything not found that way is tried as a kind-30023
-/// slug, newest version first. Redirect paths keep `link.prefix`.
+/// gets a redirect), told apart by the slug's words when several share the
+/// short id. Anything not found that way is tried as a kind-30023 slug,
+/// newest version first. Redirect paths keep `link.prefix`.
 pub fn resolve(ndb: &Ndb, txn: &Transaction, pubkey: &[u8; 32], link: &Permalink) -> Resolved {
     let found = split_short_id(link.slug)
-        .and_then(|(_, short)| find_note_by_short_id(ndb, txn, pubkey, link.date, short))
+        .and_then(|(words, short)| find_note_by_short_id(ndb, txn, pubkey, link.date, words, short))
         .or_else(|| find_article_by_slug(ndb, txn, pubkey, link));
 
     let Some((key, note)) = found else {
@@ -383,12 +385,19 @@ pub fn resolve(ndb: &Ndb, txn: &Transaction, pubkey: &[u8; 32], link: &Permalink
 }
 
 /// The author's kind-1 note whose id starts with `short`, posted on `date`
-/// or a day either side. A same-day match wins over a neighbouring one.
+/// or a day either side.
+///
+/// A short id doesn't always name one note: proof-of-work ids all start with
+/// the same zeros, so every such note of an author shares one. Among several
+/// matches, one whose slug words are `words` wins, then one posted on `date`
+/// itself. Notes that share a day, their words and a short id can't be told
+/// apart by a permalink; one of them answers for all.
 fn find_note_by_short_id<'a>(
     ndb: &Ndb,
     txn: &'a Transaction,
     pubkey: &[u8; 32],
     date: (i32, u32, u32),
+    words: &str,
     short: &str,
 ) -> Option<(NoteKey, Note<'a>)> {
     let (start, end) = utc_day_bounds(date.0, date.1, date.2)?;
@@ -403,7 +412,12 @@ fn find_note_by_short_id<'a>(
         .unwrap_or_default()
         .into_iter()
         .filter(|r| short_id(r.note.id()) == short)
-        .min_by_key(|r| !(start..end).contains(&r.note.created_at()))
+        .min_by_key(|r| {
+            (
+                note_slug_words(r.note.content()) != words,
+                !(start..end).contains(&r.note.created_at()),
+            )
+        })
         .map(|r| (r.note_key, r.note))
 }
 
@@ -941,6 +955,85 @@ mod tests {
         assert_eq!(
             resolve_path(&ndb, &pk, &format!("/jb55/2024/01/01/x-{sid}")),
             Resolved::Redirect(permalink_path(&note, Some("jb55")).unwrap())
+        );
+    }
+
+    /// Proof-of-work ids all start with the same zeros, so an author's notes
+    /// can share a short id on one day. Their slug words tell them apart.
+    #[tokio::test]
+    async fn resolve_kind1_same_day_notes_sharing_a_short_id() {
+        let ndb = temp_ndb("permalink-shared-short-id");
+        // Nonces mined so that both ids start with the same six hex chars.
+        let first = build_note(
+            1,
+            "the first note",
+            JAN_1_2024 + 3600,
+            &[&["nonce", "3910"]],
+        );
+        let second = build_note(
+            1,
+            "the second note",
+            JAN_1_2024 + 7200,
+            &[&["nonce", "2842"]],
+        );
+        let sid = short_id(first.id());
+        assert_eq!(sid, short_id(second.id()));
+        for note in [&first, &second] {
+            ingest(&ndb, &[note]).await;
+        }
+        let pk = owner_pubkey(&first);
+
+        for note in [&first, &second] {
+            let key = {
+                let txn = Transaction::new(&ndb).unwrap();
+                let key = ndb.get_note_by_id(&txn, note.id()).unwrap().key().unwrap();
+                key
+            };
+            let canonical = permalink_path(note, None).unwrap();
+            assert_eq!(
+                resolve_path(&ndb, &pk, &canonical),
+                Resolved::Found(key),
+                "{canonical}"
+            );
+        }
+        // Words that name neither still lead to one of them.
+        assert!(matches!(
+            resolve_path(&ndb, &pk, &format!("/2024/01/01/whatever-{sid}")),
+            Resolved::Redirect(_)
+        ));
+    }
+
+    /// The words outrank the day: a link one day off reaches the note it
+    /// names, not a note of that day that only shares its short id.
+    #[tokio::test]
+    async fn resolve_kind1_words_outrank_the_day() {
+        let ndb = temp_ndb("permalink-words-over-day");
+        // Nonces mined so that both ids start with the same six hex chars.
+        let day_before = build_note(
+            1,
+            "posted the day before",
+            JAN_1_2024 + 3600,
+            &[&["nonce", "302"]],
+        );
+        let after_midnight = build_note(
+            1,
+            "posted after midnight",
+            JAN_1_2024 + SECS_PER_DAY + 1800,
+            &[&["nonce", "9591"]],
+        );
+        let sid = short_id(day_before.id());
+        assert_eq!(sid, short_id(after_midnight.id()));
+        for note in [&day_before, &after_midnight] {
+            ingest(&ndb, &[note]).await;
+        }
+
+        assert_eq!(
+            resolve_path(
+                &ndb,
+                &owner_pubkey(&day_before),
+                &format!("/2024/01/01/posted-after-midnight-{sid}")
+            ),
+            Resolved::Redirect(format!("/2024/01/02/posted-after-midnight-{sid}"))
         );
     }
 
